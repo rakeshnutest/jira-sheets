@@ -536,7 +536,7 @@ async function viewSheet() {
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
     { label: '⊞ Kanban', onClick: () => { S.epicSel = new Set([S.sheetId]); go('kanban') } },
     { label: '▭ Gantt', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
-    { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.sheetId }) },
+    { label: '⬇ Export', onClick: (e) => exportMenu(e) },
   ])
 
   const ep = $('#epic'); ep.hidden = false; ep.innerHTML = ''
@@ -1736,23 +1736,37 @@ function pushDialog(target) {
   })
 }
 
-function exportMenu(e, target) {
+/**
+ * Export is strictly per-tab: the download is the tab you are looking at,
+ * filters included — never silently the whole workbook.
+ */
+function exportTarget() {
+  if (S.view === 'kanban' || S.view === 'pinned' || S.view === 'commit') {
+    const qs = { view: S.view === 'kanban' ? 'board' : S.view }
+    if (S.filters.labels.size) qs.labels = [...S.filters.labels].join(',')
+    if (S.filters.owners.size) qs.owners = [...S.filters.owners].join(',')
+    if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
+    return { qs, what: S.view === 'kanban' ? 'this Kanban (current filters)' : S.view === 'pinned' ? 'the pinned cards' : 'the Commit board' }
+  }
+  if (S.view === 'gantt' && S.ganttScope === 'global') {
+    return { qs: { scope: 'workbook' }, what: 'the global Gantt (all epics)' }
+  }
+  const sheet = S.boot.sheets.find((x) => x.id === S.sheetId)
+  return { qs: { sheetId: String(S.sheetId) }, what: `this epic — ${sheet?.name ?? ''}` }
+}
+
+function exportMenu(e) {
+  const t = exportTarget()
   popover(e.currentTarget, (p, close) => {
-    p.append(el('div', 'hd', 'Export — downloads immediately'))
+    p.append(el('div', 'hd', `Export ${t.what}`))
     for (const [fmt, label] of [['csv', 'CSV'], ['tsv', 'TSV'], ['json', 'JSON'], ['md', 'Markdown'], ['html', 'HTML (printable)']]) {
       const b = el('button', null, label)
       b.onclick = () => {
         close()
-        const qs = new URLSearchParams({ format: fmt, scope: target.scope ?? 'sheet' })
-        if (target.sheetId) qs.set('sheetId', target.sheetId)
-        location.href = '/api/export?' + qs
+        location.href = '/api/export?' + new URLSearchParams({ format: fmt, ...t.qs })
       }
       p.append(b)
     }
-    p.append(el('div', 'sep'))
-    const b = el('button', null, 'Whole workbook (all epics)')
-    b.onclick = () => { close(); location.href = '/api/export?' + new URLSearchParams({ format: 'csv', scope: 'workbook' }) }
-    p.append(b)
   })
 }
 
@@ -1820,7 +1834,7 @@ async function viewCommit() {
   topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
     epicFilterButton(),
     ...jiraButtons({ label: 'Commit board — all epics' }),
-    { label: '⬇ Export', onClick: (e) => exportMenu(e, { scope: 'workbook' }) }])
+    { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
   filterBar(d.shown, d.total, ['labels', 'owners', 'kpis'])
 
   $('#view').classList.add('boardhost')
@@ -1994,7 +2008,7 @@ async function viewKanban(opts = {}) {
         await refresh()
       } },
     ...jiraButtons({ label: `Kanban — ${epicSelLabel()}` }),
-    { label: '⬇ Export', onClick: (e) => exportMenu(e, S.epicSel.size === 1 ? { sheetId: [...S.epicSel][0], scope: 'sheet' } : { scope: 'workbook' }) }])
+    { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
   filterBar(d.shown, d.total, ['labels', 'owners'])
   const bar = $('#subbar')
   bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
@@ -2129,7 +2143,7 @@ async function viewGantt() {
     ...jiraButtons(S.ganttScope === 'sheet'
       ? { sheetId: S.sheetId, label: `Gantt — ${sheetName}` }
       : { label: 'Gantt — all epics' }),
-    { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.ganttScope === 'sheet' ? S.sheetId : undefined, scope: S.ganttScope === 'global' ? 'workbook' : 'sheet' }) }])
+    { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
 
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
   for (const [k, label] of [['showDeps', 'Dependencies'], ['showCrit', 'Critical path'], ['showSlack', 'Slack']]) {

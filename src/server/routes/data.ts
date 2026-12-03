@@ -671,6 +671,190 @@ export function registerData(app: FastifyInstance) {
     return { ok: true, ...res }
   })
 
+  /* ---------------- export (§9): the full picture, one row per item ------- */
+
+  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; pinned?: string } }>(
+    '/api/export',
+    async (req, reply) => {
+      const fmt = (req.query.format ?? 'csv').toLowerCase()
+      // Each tab downloads exactly what it shows: view=board|pinned|commit
+      // reproduces that tab's filtering; otherwise sheet/workbook scope.
+      const view = ['board', 'pinned', 'commit'].includes(req.query.view ?? '') ? req.query.view : null
+      const scope = view || req.query.scope === 'workbook' ? 'workbook' : 'sheet'
+      const sheets = scope === 'workbook'
+        ? all<{ id: number; name: string; epic_issue_key: string | null }>(
+            'SELECT id,name,epic_issue_key FROM sheet WHERE archived_at IS NULL ORDER BY position')
+        : all<{ id: number; name: string; epic_issue_key: string | null }>(
+            'SELECT id,name,epic_issue_key FROM sheet WHERE id=?', Number(req.query.sheetId ?? 0))
+      if (!sheets.length) return reply.code(404).send({ error: { code: 'not_found', message: 'No such sheet' } })
+
+      const fLabels = (req.query.labels ?? '').split(',').filter(Boolean)
+      const fOwners = (req.query.owners ?? '').split(',').filter(Boolean)
+      const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const tabKeeps = (r: ReturnType<typeof hydrate>): boolean => {
+        if (!view) return true
+        if (r.level === 'epic' || r.level === 'feat') return false     // boards show tasks
+        if (fSheets.length && !fSheets.includes(r.sheetId)) return false
+        if (fLabels.length && !fLabels.some((l) => r.labels.includes(l))) return false
+        if (fOwners.length) {
+          const o = (r.values['owner'] as { name?: string } | null)?.name
+          if (!o || !fOwners.includes(o)) return false
+        }
+        if (view === 'pinned') return r.pinned
+        if (view === 'board') return r.committed === 1
+        return true   // commit board: all three states, its column says which
+      }
+
+      const pick = (v: unknown): string => {
+        if (v == null) return ''
+        if (Array.isArray(v)) return v.map((x) => (x as { value?: string; label?: string; id?: string }).value ?? (x as { label?: string }).label ?? (x as { id?: string }).id ?? '').join('; ')
+        if (typeof v === 'object') {
+          const o = v as { displayName?: string; value?: string; title?: string }
+          return o.displayName ?? o.value ?? o.title ?? ''
+        }
+        return String(v)
+      }
+      const dstamp = (t: number | null | undefined) => (t ? new Date(t).toISOString().slice(0, 10) : '')
+
+      type Out = Record<string, string | number>
+      const data: Out[] = []
+      for (const sh of sheets) {
+        for (const r of sheetRows(sh.id)) {
+          if (!tabKeeps(r)) continue
+          // every comment, author-stamped — the standup record travels with the file
+          const comments = all<{ author_display: string | null; author_name: string | null; body: string; at: number | null }>(
+            `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at
+               FROM comment WHERE row_id=? ORDER BY at`, r.id,
+          )
+          const commentText = comments
+            .map((c) => `[${c.author_display ?? c.author_name ?? '—'} ${dstamp(c.at)}] ${c.body}`)
+            .join('\n')
+          // testing / automation state via the spawn ledger
+          const spawns = all<{ template_id: string; created_issue_key: string | null; created_row_id: number | null }>(
+            "SELECT template_id, created_issue_key, created_row_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
+          )
+          const spawnCell = (tpl: string) => {
+            const sp = spawns.find((x) => x.template_id === tpl)
+            if (!sp) return ''
+            const st = sp.created_row_id
+              ? get<{ stage: string | null }>('SELECT stage FROM row WHERE id=?', sp.created_row_id)?.stage
+              : null
+            return `${sp.created_issue_key ?? ''}${st ? ` (${st.replace(/_/g, ' ')})` : ''}`.trim()
+          }
+          const testing = spawnCell('testing')
+          const tested = r.stage === 'testing_done' || r.stage === 'automation_done'
+            || /testing_done|automation_done/.test(testing) ? 'yes' : (testing ? 'in progress' : '')
+
+          data.push({
+            ...(view ? {
+              'Board column': view === 'commit'
+                ? (r.committed === 1 ? 'Committed' : r.committed === 0 ? 'Deferred' : 'Undecided')
+                : (r.stage ?? 'to_start').replace(/_/g, ' '),
+            } : {}),
+            Epic: sh.epic_issue_key ?? sh.name,
+            '#': r.serial ?? '',
+            Level: r.level.toUpperCase(),
+            Key: r.issueKey ?? '',
+            Summary: r.summary,
+            Description: r.description ?? '',
+            Stage: r.stage?.replace(/_/g, ' ') ?? '',
+            Blocked: r.blocked ? 'yes' : '',
+            'Date missed': r.overdue ? `yes — ${r.overdueDays}d late` : '',
+            // tri-state survives: committed / deferred / blank, never a boolean
+            Commit: r.committed === 1 ? 'committed' : r.committed === 0 ? 'deferred' : '',
+            Pinned: r.pinned ? 'yes' : '',
+            Priority: pick(r.values['priority']),
+            Component: pick(r.values['component']),
+            'Sub-component': pick(r.values['subcomponent']),
+            KPI: pick(r.values['kpi_alignment']),
+            'Main owner': pick(r.values['owner']),
+            'Co-owner': pick(r.values['co_owner']),
+            Reviewer: pick(r.values['reviewer']),
+            Predecessors: r.predecessors.map((p) => p.token + (p.type === 'FS' ? '' : p.type) + (p.lag ? `+${p.lag}d` : '')).join(', '),
+            'Duration (d)': r.duration ?? '',
+            Start: r.start ?? '',
+            End: r.end ?? '',
+            Testing: testing,
+            Tested: tested,
+            Automation: spawnCell('automation'),
+            Links: ((r.values['links'] as Array<{ type: string; url: string }> | null) ?? [])
+              .map((l) => `${l.type}: ${l.url}`).join('\n'),
+            Labels: r.labels.join(' '),
+            Critical: r.critical ? 'yes' : '',
+            'Slack (d)': r.slack ?? '',
+            'Due soon': r.dueSoon ? `in ${r.dueInDays}d` : '',
+            'Schedule mode': r.scheduleMode,
+            'Updated since standup clear': r.commentedSinceClear ? 'yes' : '',
+            'Last comment at': dstamp(r.lastCommentAt),
+            'Sync state': r.syncState,
+            'Comment count': r.comments,
+            Comments: commentText,
+          })
+          // Every admin-added column rides along too — nothing a column holds
+          // is allowed to vanish in an export. Inherited values say so.
+          const COVERED = new Set(['priority', 'component', 'subcomponent', 'kpi_alignment',
+            'owner', 'co_owner', 'reviewer', 'links', 'labels', 'summary', 'description'])
+          for (const [key, val] of Object.entries(r.values)) {
+            if (COVERED.has(key) || val == null) continue
+            const label = get<{ label: string }>('SELECT label FROM field_def WHERE key=? LIMIT 1', key)?.label ?? key
+            data[data.length - 1]![label] = pick(val)
+          }
+          for (const k of ['component', 'subcomponent'] as const) {
+            const inh = (r.inheritedFrom ?? {})[k]
+            if (inh) {
+              const col = k === 'component' ? 'Component' : 'Sub-component'
+              data[data.length - 1]![col] = `${pick(r.values[k])} (inherited from ${inh.level})`
+            }
+          }
+        }
+      }
+
+      const name = view ? `${view}-board` : scope === 'workbook' ? 'workbook' : sheets[0]!.name.replace(/\W+/g, '-').toLowerCase()
+      const send = (body: string, type: string, ext: string) =>
+        reply.header('content-type', type)
+          .header('content-disposition', `attachment; filename="chia-${name}.${ext}"`)
+          .send(body)
+      const cols = [...new Set(data.flatMap((d) => Object.keys(d)))]
+
+      if (fmt === 'json') {
+        return send(JSON.stringify({ exportedAt: new Date().toISOString(), scope, rows: data }, null, 2), 'application/json', 'json')
+      }
+      if (fmt === 'md' || fmt === 'markdown') {
+        const lines: string[] = []
+        let epic = ''
+        for (const d of data) {
+          if (String(d['Epic']) !== epic) { epic = String(d['Epic']); lines.push(`\n## ${epic}\n`) }
+          if (d['Level'] === 'EPIC') continue
+          const indent = d['Level'] === 'FEAT' ? '' : d['Level'] === 'TASK' ? '  ' : '    '
+          const box = d['Stage'] === 'done' || String(d['Stage']).endsWith('done') ? 'x' : ' '
+          lines.push(`${indent}- [${box}] **${d['Key'] || '—'}** ${d['Summary']}  _(${d['Stage']}${d['Main owner'] ? ', ' + d['Main owner'] : ''}${d['Start'] ? `, ${d['Start']}→${d['End']}` : ''}${d['Date missed'] ? ', LATE' : ''})_`)
+        }
+        return send(`# Chia export\n${lines.join('\n')}\n`, 'text/markdown; charset=utf-8', 'md')
+      }
+      if (fmt === 'html') {
+        const escape = (x: unknown) => String(x ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!))
+        const body = `<!doctype html><meta charset="utf-8"><title>Chia export</title>
+<style>body{font:12px -apple-system,system-ui,sans-serif;margin:20px}table{border-collapse:collapse}
+th,td{border:1px solid #d1d9e0;padding:3px 6px;text-align:left;vertical-align:top;max-width:340px}
+th{background:#f6f8fa;position:sticky;top:0}tr.epic{font-weight:600;background:#f6f8fa}
+td{white-space:pre-wrap}@media print{@page{size:landscape}}</style>
+<h1>Chia export</h1><p>${new Date().toISOString()}</p>
+<table><thead><tr>${cols.map((c) => `<th>${escape(c)}</th>`).join('')}</tr></thead><tbody>
+${data.map((d) => `<tr${d['Level'] === 'EPIC' ? ' class="epic"' : ''}>${cols.map((c) => `<td>${escape(d[c])}</td>`).join('')}</tr>`).join('\n')}
+</tbody></table>`
+        return send(body, 'text/html; charset=utf-8', 'html')
+      }
+      // CSV / TSV — multi-line cells (comments, links) survive via quoting
+      const sep = fmt === 'tsv' ? '\t' : ','
+      const q = (x: unknown) => {
+        const v = String(x ?? '')
+        return /[",\n\t]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
+      }
+      const csv = [cols.join(sep), ...data.map((d) => cols.map((c) => q(d[c])).join(sep))].join('\n')
+      return send(csv, `text/${fmt === 'tsv' ? 'tab-separated-values' : 'csv'}; charset=utf-8`, fmt === 'tsv' ? 'tsv' : 'csv')
+    },
+  )
+
   /** Demo mode refuses pushes, so demo state can't look like it reached Jira. */
   app.post('/api/push', async (_req, reply) => {
     if (isDemo()) {

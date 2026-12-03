@@ -6,7 +6,9 @@ A spreadsheet, Kanban board and Gantt chart over **Jira Data Center**.
 `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with Smartsheet-style
 scheduling, commit gating, auto-spawned QA follow-ups, and full export.
 
-Full design: **[docs/SPEC.md](docs/SPEC.md)** (16 sections). Section numbers
+Full design: **[docs/SPEC.md](docs/SPEC.md)** (17 sections — §17 is the as-built
+record). API reference: **[docs/API.md](docs/API.md)**. UI guide:
+**[docs/UI.md](docs/UI.md)**. Section numbers
 below refer to it.
 
 ---
@@ -97,6 +99,9 @@ npm run jira:doctor            # validate instance config against live Jira
 npm run jira:doctor -- --write # auto-fill everything detectable
 npm run backup                 # VACUUM INTO data/backups/
 npm run typecheck              # tsc --noEmit
+npm test                       # unit + API suite (boots a throwaway server)
+npm run test:ui                # renders the SPA in headless Chrome, asserts the shell
+npm run test:all               # both
 ./uninstall.sh                 # stop + remove .env, KEEPS data/
 ./uninstall.sh --purge         # also delete data/ (asks for confirmation)
 ```
@@ -155,7 +160,10 @@ one outbound Jira request.
 ```
 install.sh  uninstall.sh          one-script install (§15)
 config/jira.instance.ts           every instance-specific id (§14)
-docs/SPEC.md                      the design
+docs/SPEC.md                      the design (+ §17 as-built)
+docs/API.md                       API reference (every endpoint)
+docs/UI.md                        per-tab UI guide
+tests/                            unit + API suites, UI smoke
 src/server/
   index.ts                        boot, CSP, graceful shutdown
   env.ts                          flag → env → .env → default

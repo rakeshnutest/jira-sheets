@@ -1,8 +1,8 @@
-# JiraSheets — Spec
+# Chia (JiraSheets) — Spec
 
-A Google-Sheets-style web app over **Jira Data Center**. Hierarchy is `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with a six-stage Kanban board of committed work, comment sync, auto-spawned QA follow-ups, and full export.
+A Google-Sheets-style web app over **Jira Data Center**. Hierarchy is `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with a six-stage Kanban board of committed work, comment sync, auto-spawned QA follow-ups, and full export. Shipped under the product name **Chia** — §17 records the as-built state.
 
-- **Status:** draft v1
+- **Status:** v1 built and verified (see §17); §1–§16 are the original design
 - **Target Jira:** Jira Data Center / Server (self-hosted), REST API **v2** + Agile API 1.0
 - **Store of record:** persistent on-disk **SQLite** (WAL), survives restarts; Jira remains authoritative for a defined subset of fields
 
@@ -2325,3 +2325,121 @@ Ranked by how much they change the build. Everything here has a working default 
 21. **Board type** — Scrum or Kanban? Sprint-on-create assumes Scrum with a sprint field on the create screen.
 22. **Deployment host** (§15) — which machine, and is there a systemd/launchd service manager, or would you rather run the Docker path? Also: TLS at the app or at a proxy, and which port you want as the default.
 23. **Scale** — rough rows per epic and epics per project, so the virtualisation targets are set right.
+
+---
+
+## 17. As built — v1 demo (December 2026)
+
+The sections above are the plan. This section records what actually shipped,
+where reality intentionally diverged, and why. Everything below is running,
+exercised in a live browser, and covered by the automated suites in `tests/`.
+
+### 17.1 Name and identity
+
+The product shipped as **Chia** (brand block above the sheet rail). The repo
+and service identifiers remain `jira-sheets` / `com.jirasheets.app`.
+
+### 17.2 Stack — leaner than specced
+
+A3 planned React + TanStack + better-sqlite3 + Drizzle. The build dropped all
+of it:
+
+| Specced | Shipped | Why |
+|---|---|---|
+| React + TanStack | one vanilla-JS SPA (`src/web/workspace.js`) | no build step, no supply chain, instant loads |
+| better-sqlite3 + Drizzle | Node ≥22.5 built-in `node:sqlite`, hand-written numbered migrations (001–010) | zero native deps; `npm ci` can never fail on a compiler |
+| ts-node/tsc build | `--experimental-strip-types` + `erasableSyntaxOnly` | TypeScript types with no emit step |
+
+Runtime dependencies are exactly two: `fastify`, `@fastify/cookie`.
+
+### 17.3 Security model as implemented
+
+- Jira PAT and GitHub token are **write-only**: envelope-encrypted (per-record
+  AES-256-GCM DEK wrapped by the KEK at `data/.kek`, mode 0600) and no route
+  at any privilege returns them — status endpoints expose fingerprint and
+  expiry only. Log redaction is by registered secret value, not pattern.
+- Admin credentials (default `panacea`/`panacea`, scrypt-hashed) exist **only**
+  on the admin dashboard; the rest of the app is deliberately login-free (A2c).
+- The GitHub token is installed by `install.sh` (prompted alongside Jira), is
+  verified against the expected login **before** sealing, and never has a UI
+  field while healthy — only absent/expired/rejected states render the
+  one-shot entry, and `POST /api/setup/git-token` 409s forever after first use.
+
+### 17.4 Behavioral deltas vs the plan
+
+- **Hierarchy hard rule**: EPIC→FEAT only; FEAT→TASK/SUBTASK; TASK→SUBTASK;
+  enforced server-side (409 `bad_nesting`) and mirrored in `allowedChildren`
+  in the bootstrap payload. FEAT creation asks for a description only — never
+  a duration (FEATs/EPICs always roll up).
+- **Done flow**: the close gate asks for the GitHub/code link *at the moment
+  of marking Done* (skipped if evidence already exists), then offers the
+  Testing and Automation spawns with **separate prompts each**; the spawn
+  ledger makes creation idempotent and remembers explicit skips.
+- **Comments**: always attributed to the service-token account — the "posted
+  as" selector was removed because Jira DC attributes REST calls to the PAT
+  user regardless. The standup tick (`clear status`) is one-click and
+  non-destructive, available on the sheet and the kanban board; a global
+  clear-all exists too.
+- **Executive story**: the top of the kanban is **hand-written** (max 4 lines,
+  collapsible) — deliberately not generated. Pinning is a separate concept:
+  📌 on every card plus a dedicated Pinned board (pins show regardless of
+  commit state).
+- **Scheduling**: Smartsheet semantics as specced (§7.8) with inclusive
+  working-day arithmetic, implicit FS on the predecessor's end date, and
+  **latest-of-multiple-predecessors drives the date** (the driving edge is
+  flagged in the API and UI). Start/End are both editable; editing End derives
+  Duration. Cycles are refused *before* any write, with the loop named.
+  Parent rollup is skipped when a parent carries its own duration. Slack and
+  the critical path use a dependency-type-aware backward pass. The Gantt
+  filter bar (Epics ▾ / FEATs ▾ checkbox dropdowns, labels, owners) is pinned
+  to the bottom of the tab and stays visible even with zero results.
+- **Scoping sentinel**: every epic/FEAT checkbox filter distinguishes "empty =
+  everything" from "**explicitly none**" (`-1` sentinel) — Uncheck-all shows
+  an empty board/Gantt rather than silently showing everything. Filter state
+  persists per browser (`localStorage`, `chia.filters.v1`), so a JAN-2027
+  dashboard is still the JAN-2027 dashboard on revisit.
+- **Exports**: strictly per-tab (`view=board|pinned|commit`), full-fidelity
+  (comments, descriptions, dates, date-missed, tested, labels, tri-state
+  commit as words, predecessors, links, every custom column, inherited values
+  marked). Because automation browsers hijack downloads, `?save=1` makes the
+  server itself write the file to `~/Downloads` and report the absolute path.
+- **Jira integration surface**: `GET /api/push/payloads` renders the entire
+  local diff as Jira DC REST v2 JSON (method/path/body per operation) with
+  `__TODO_*__` placeholders for unresolved instance config — integration is
+  copy-paste or pipe, no SDK needed.
+- **Component / sub-component**: accepted at connect time (install prompt and
+  `/api/setup/jira`), stamped on each new epic, inherited downward until a row
+  overrides (§5.7 as planned).
+- **Month labels**: bulk add (`JAN-2027 FEB-2027 …`) in the admin dashboard;
+  catalog-only enforcement on rows with per-label rejection reporting.
+- Removed on request during iteration: review column, Slack (messaging)
+  column, P99 latency column, "on critical path" stat chip, the not-committed
+  board toggle, kanban highlight feature (migration 008 replaced it with the
+  executive story).
+
+### 17.5 Deployment as implemented
+
+`install.sh` is the one script (§15): port parameter; Jira URL/project/email/
+PAT prompts; component/sub-component; GitHub username+token (verified before
+sealing; after first install it rotates via the admin API); optional demo
+seed; health gate. Persistence across reboots is a **launchd user agent**
+(`com.jirasheets.app`, RunAtLoad + KeepAlive, absolute npm path) rather than
+systemd, matching the macOS deployment host. Data lives in `data/`
+(SQLite WAL + `.kek`); `npm run backup` uses `VACUUM INTO`.
+
+### 17.6 Verification
+
+- `npm test` — 38 assertions: pure unit tests of the working-day engine
+  (`tests/unit.schedule.test.mjs`) plus a full API integration suite
+  (`tests/api.test.mjs`) that boots a disposable server on a random port with
+  a temp data dir and exercises every contract in `docs/API.md` — nesting
+  law, tri-state commit, close gate + spawn ledger, cycle refusal,
+  latest-predecessor wins, `-1` sentinel, export fidelity, payload shape,
+  admin gating, secret non-leakage.
+- `npm run test:ui` — renders the real SPA in headless Chrome (JS executed)
+  and asserts the visible shell: brand, every tab, the grid, stage pipeline,
+  export control, and an empty error bar.
+- Both suites were run in a 50-iteration loop (UI smoke every 10th) with
+  **50/50 green** before release.
+- Documentation: `docs/API.md` (full endpoint reference) and `docs/UI.md`
+  (per-tab guide).

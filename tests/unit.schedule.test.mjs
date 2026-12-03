@@ -1,0 +1,87 @@
+/**
+ * Pure unit tests for the scheduling engine (src/server/schedule.ts).
+ * No database, no server — a hand-built calendar exercises the working-day
+ * arithmetic that every Gantt date in the app is derived from.
+ *
+ * Run: npm test   (node --test with --experimental-strip-types)
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  iso, parse, isWorking, nextWorking,
+  addWorkingDays, subWorkingDays, wdDiff, workingDaysInclusive,
+} from '../src/server/schedule.ts'
+
+// Mon–Fri working, no exceptions.
+const CAL = { workingDays: new Set([1, 2, 3, 4, 5]), exceptions: new Map() }
+// Same, but Thu 2026-01-08 is a holiday and Sat 2026-01-10 is a working day.
+const CAL_EX = {
+  workingDays: new Set([1, 2, 3, 4, 5]),
+  exceptions: new Map([['2026-01-08', false], ['2026-01-10', true]]),
+}
+
+test('iso/parse round-trip', () => {
+  assert.equal(iso(parse('2026-03-02')), '2026-03-02')
+})
+
+test('isWorking: weekdays yes, weekend no', () => {
+  assert.equal(isWorking(parse('2026-01-05'), CAL), true)   // Mon
+  assert.equal(isWorking(parse('2026-01-09'), CAL), true)   // Fri
+  assert.equal(isWorking(parse('2026-01-10'), CAL), false)  // Sat
+  assert.equal(isWorking(parse('2026-01-11'), CAL), false)  // Sun
+})
+
+test('isWorking: exceptions override both directions', () => {
+  assert.equal(isWorking(parse('2026-01-08'), CAL_EX), false) // Thu holiday
+  assert.equal(isWorking(parse('2026-01-10'), CAL_EX), true)  // working Sat
+})
+
+test('nextWorking rolls a weekend start to Monday', () => {
+  assert.equal(iso(nextWorking(parse('2026-01-10'), CAL)), '2026-01-12')
+  assert.equal(iso(nextWorking(parse('2026-01-05'), CAL)), '2026-01-05') // already working
+})
+
+test('addWorkingDays is inclusive: Mon + 5d = Fri', () => {
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 5, CAL)), '2026-01-09')
+})
+
+test('addWorkingDays: 1-day task starts and ends same day', () => {
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 1, CAL)), '2026-01-05')
+})
+
+test('addWorkingDays spans a weekend: Thu + 4d = Tue', () => {
+  assert.equal(iso(addWorkingDays(parse('2026-01-08'), 4, CAL)), '2026-01-13')
+})
+
+test('addWorkingDays skips a holiday', () => {
+  // Wed + 3d with Thu 01-08 off and Sat 01-10 on: Wed, Fri, Sat → Sat
+  assert.equal(iso(addWorkingDays(parse('2026-01-07'), 3, CAL_EX)), '2026-01-10')
+})
+
+test('addWorkingDays elapsed-day unit ignores the calendar', () => {
+  assert.equal(iso(addWorkingDays(parse('2026-01-09'), 3, CAL, 'ed')), '2026-01-11') // Fri+3ed → Sun
+})
+
+test('subWorkingDays is the inverse direction', () => {
+  // 2 working days before Mon = Thu (skipping the weekend)
+  assert.equal(iso(subWorkingDays(parse('2026-01-12'), 2, CAL)), '2026-01-08')
+})
+
+test('wdDiff counts working days between dates, signed', () => {
+  assert.equal(wdDiff(parse('2026-01-05'), parse('2026-01-09'), CAL), 4)   // Mon→Fri
+  assert.equal(wdDiff(parse('2026-01-09'), parse('2026-01-12'), CAL), 1)   // Fri→Mon, weekend free
+  assert.equal(wdDiff(parse('2026-01-09'), parse('2026-01-05'), CAL), -4)  // reversed sign
+  assert.equal(wdDiff(parse('2026-01-05'), parse('2026-01-05'), CAL), 0)
+})
+
+test('workingDaysInclusive is the inverse of addWorkingDays', () => {
+  for (const [start, days] of [['2026-01-05', 1], ['2026-01-05', 5], ['2026-01-08', 4], ['2026-01-06', 10]]) {
+    const end = addWorkingDays(parse(start), days, CAL)
+    assert.equal(workingDaysInclusive(parse(start), end, CAL), days,
+      `round-trip ${start} +${days}d`)
+  }
+})
+
+test('workingDaysInclusive: weekend-only span counts zero', () => {
+  assert.equal(workingDaysInclusive(parse('2026-01-10'), parse('2026-01-11'), CAL), 0)
+})

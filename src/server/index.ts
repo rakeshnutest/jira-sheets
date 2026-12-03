@@ -11,7 +11,7 @@ import { verifyCandidate, errDetail } from './jira/client.ts'
 import { hashPassword } from './crypto/envelope.ts'
 import { registerHealth } from './routes/health.ts'
 import { registerSetup, adminConfigured, putSetting } from './routes/setup.ts'
-import { registerAdmin, requireAdmin } from './routes/admin.ts'
+import { registerAdmin, requireAdmin, seedAdminLogin } from './routes/admin.ts'
 import { registerGit, startGitScheduler } from './routes/git.ts'
 import { registerStatic } from './routes/static.ts'
 import { registerDemo } from './routes/demo.ts'
@@ -101,6 +101,7 @@ async function main() {
   }
 
   await consumeBootstrap()
+  seedAdminLogin()
 
   const app = await build()
   await app.listen({ port: env.port, host: env.host })

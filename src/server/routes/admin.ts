@@ -54,12 +54,30 @@ export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+function adminUser(): string {
+  return get<{ value: string | null }>("SELECT value FROM app_setting WHERE key='admin_login_user'")?.value ?? 'panacea'
+}
+
+/** Seed the admin account once: panacea / panacea, changeable in the dashboard. */
+export function seedAdminLogin() {
+  if (!get("SELECT 1 FROM app_setting WHERE key='admin_login_user'")) {
+    run("INSERT INTO app_setting (key,value) VALUES ('admin_login_user','panacea')")
+    run(
+      `INSERT INTO app_setting (key,value) VALUES ('admin_password_hash',?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      hashPassword('panacea'),
+    )
+    log.warn('admin account seeded as panacea/panacea — change it in the admin dashboard')
+  }
+}
+
 export function registerAdmin(app: FastifyInstance) {
-  app.post<{ Body: { password?: string } }>('/api/admin/login', async (req, reply) => {
+  app.post<{ Body: { username?: string; password?: string } }>('/api/admin/login', async (req, reply) => {
     const stored = adminHash()
     if (!stored) return reply.code(409).send({ error: { code: 'not_setup', message: 'Run setup first' } })
+    const okUser = (req.body?.username ?? '').trim().toLowerCase() === adminUser().toLowerCase()
     // Constant-time compare inside verifyPassword; generic message either way.
-    if (!req.body?.password || !verifyPassword(req.body.password, stored)) {
+    if (!okUser || !req.body?.password || !verifyPassword(req.body.password, stored)) {
       log.warn('admin login failed', { ip: req.ip })
       await new Promise((r) => setTimeout(r, 300))
       return reply.code(401).send({ error: { code: 'bad_credentials', message: 'Incorrect password' } })

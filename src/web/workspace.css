@@ -201,6 +201,19 @@ td.dur{text-align:right;font:11px var(--mono)}
 
 /* ===== boards ===== */
 .cols{display:flex;gap:11px;padding:13px;align-items:flex-start;min-height:100%}
+/* Board views own their horizontal scroll: the scrollbar sits directly under
+   the columns, always visible — not at the bottom of a tall page where the
+   last columns (and their buttons) silently fall off-screen. */
+#view.boardhost{overflow:hidden;display:flex;flex-direction:column}
+.boardhost .cols{flex:1;min-height:0;overflow-x:auto;overflow-y:hidden;
+  align-items:stretch;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.boardhost .cols::-webkit-scrollbar{height:10px}
+.boardhost .cols::-webkit-scrollbar-thumb{background:var(--border);border-radius:9px;
+  border:2px solid var(--bg)}
+.boardhost .cols::-webkit-scrollbar-thumb:hover{background:var(--fg-faint)}
+.boardhost .col{display:flex;flex-direction:column;min-height:0}
+.boardhost .col .items{flex:1;min-height:0}
+.boardhost .selbar{flex:none}
 .col{flex:1 1 0;min-width:218px;background:var(--bg-sub);border:1px solid var(--border-soft);
   border-radius:9px;display:flex;flex-direction:column;max-height:100%}
 .col > h3{margin:0;padding:9px 12px;font-size:12px;font-weight:600;display:flex;align-items:center;

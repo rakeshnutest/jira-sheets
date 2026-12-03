@@ -29,7 +29,7 @@ const S = {
   ganttScope: 'sheet', ganttColor: 'feat', ganttZoom: 'week',
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
-  boardScope: 'workbook', admPanel: 'jira', admin: false, sheetFilter: '',
+  epicSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
@@ -364,7 +364,7 @@ function renderRail() {
   }
   for (const s of shown) {
     const wrap = el('div')
-    const scoped = S.view === 'sheet' || (S.view === 'gantt' && S.ganttScope === 'sheet') || (S.view === 'kanban' && S.boardScope === 'sheet')
+    const scoped = S.view === 'sheet' || (S.view === 'gantt' && S.ganttScope === 'sheet') || (S.view === 'kanban' && S.epicSel.size === 1 && S.epicSel.has(s.id))
     const b = el('button', 'sheetitem' + (s.id === S.sheetId && scoped ? ' active' : ''))
     const nm = el('div', 'nm')
     nm.append(el('span', 't', s.name))
@@ -389,7 +389,7 @@ function renderRail() {
     // control should never be invisible.
     const acts = el('div', 'sheetacts')
     for (const [label, title, run] of [
-      ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.boardScope = 'sheet'; go('kanban') }],
+      ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('kanban') }],
       ['▭ Gantt', `Gantt for ${s.name}`, () => { S.sheetId = s.id; S.ganttScope = 'sheet'; go('gantt') }],
     ]) {
       const btn = el('button', 'tb mini', label)
@@ -442,6 +442,7 @@ function sheetMenu(anchor, s) {
 
 async function go(view) {
   hideHover()
+  $('#view').classList.remove('boardhost')
   S.view = view
   renderRail()
   $('#epic').hidden = true; $('#subbar').hidden = true
@@ -496,7 +497,7 @@ async function viewSheet() {
   topbar([
     sheet.name, { el: el('span', 'ekey', sheet.epic_issue_key ?? 'not in Jira') }, 'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
-    { label: '⊞ Kanban', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
+    { label: '⊞ Kanban', onClick: () => { S.epicSel = new Set([S.sheetId]); go('kanban') } },
     { label: '▭ Gantt', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.sheetId }) },
   ])
@@ -1634,18 +1635,68 @@ async function refresh() {
   await go(S.view)
 }
 
+/** Epic multi-select: check and uncheck any set; empty selection = all. */
+function epicFilterButton() {
+  const total = S.boot.sheets.length
+  const n = S.epicSel.size
+  const label = n === 0 ? 'Epics: all ▾' : n === 1
+    ? `Epic: ${S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name.slice(0, 16) ?? '1'} ▾`
+    : `Epics: ${n}/${total} ▾`
+  return {
+    label, pressed: n > 0,
+    onClick: (e) => popover(e.currentTarget, (p, close) => {
+      p.style.minWidth = '260px'
+      p.append(el('div', 'hd', 'Show epics'))
+      for (const sh of S.boot.sheets) {
+        const checked = S.epicSel.size === 0 || S.epicSel.has(sh.id)
+        const b = el('button')
+        b.append(el('span', null, checked ? '☑' : '☐'))
+        b.append(el('span', null, sh.name))
+        b.append(el('span', 'key', sh.epic_issue_key ?? ''))
+        b.onclick = () => {
+          if (S.epicSel.size === 0) {
+            // "all" → unchecking one means: everything except that one
+            S.epicSel = new Set(S.boot.sheets.map((x) => x.id))
+            S.epicSel.delete(sh.id)
+          } else if (S.epicSel.has(sh.id)) {
+            S.epicSel.delete(sh.id)
+          } else {
+            S.epicSel.add(sh.id)
+            if (S.epicSel.size === S.boot.sheets.length) S.epicSel.clear()  // all checked = all
+          }
+          close(); go(S.view)
+        }
+        p.append(b)
+      }
+      p.append(el('div', 'sep'))
+      const allB = el('button', null, 'Check all')
+      allB.onclick = () => { S.epicSel.clear(); close(); go(S.view) }
+      const noneB = el('button', null, 'Uncheck all')
+      noneB.onclick = () => { S.epicSel = new Set([-1]); close(); go(S.view) }
+      p.append(allB, noneB)
+    }),
+  }
+}
+const epicSelParam = () => (S.epicSel.size ? [...S.epicSel].join(',') : '')
+const epicSelLabel = () => S.epicSel.size === 0 ? 'all epics'
+  : S.epicSel.size === 1 ? (S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name ?? '1 epic')
+  : `${S.epicSel.size} epics`
+
 /* ======================= COMMIT BOARD ======================= */
 async function viewCommit() {
   const qs = new URLSearchParams()
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.filters.kpis.size) qs.set('kpis', [...S.filters.kpis].join(','))
+  if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   const d = await api('/api/commit-board?' + qs)
-  topbar(['◫ Commit board', { el: el('span', 'ekey', S.boot.workbook.projectKey) }, 'spacer',
+  topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
+    epicFilterButton(),
     ...jiraButtons({ label: 'Commit board — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { scope: 'workbook' }) }])
   filterBar(d.shown, d.total, ['labels', 'owners', 'kpis'])
 
+  $('#view').classList.add('boardhost')
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')
@@ -1776,21 +1827,20 @@ async function viewKanban() {
   const qs = new URLSearchParams()
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.boardScope === 'sheet' && S.sheetId) qs.set('sheetId', S.sheetId)
+  if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   const d = await api('/api/board?' + qs)
-  const sheetName = S.boot.sheets.find((x) => x.id === S.sheetId)?.name ?? ''
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
   topbar(['⊞ Kanban',
-    { el: el('span', 'ekey', (S.boardScope === 'sheet' ? sheetName + ' · ' : 'all epics · ') + 'committed work only') },
+    { el: el('span', 'ekey', epicSelLabel() + ' · committed work only') },
     'spacer',
-    { label: 'This epic', pressed: S.boardScope === 'sheet', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
-    { label: 'All epics', pressed: S.boardScope === 'workbook', onClick: () => { S.boardScope = 'workbook'; go('kanban') } },
+    epicFilterButton(),
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
       title: 'One click: marks every current comment as seen. Nothing is deleted — rows commented on afterwards get their ✓ back.',
       onClick: async () => {
-        if (S.boardScope === 'sheet' && S.sheetId) {
-          const res = await guard(() => api(`/api/sheets/${S.sheetId}/comments/clear-status`, { method: 'POST' }), null)
+        if (S.epicSel.size === 1) {
+          const only = [...S.epicSel][0]
+          const res = await guard(() => api(`/api/sheets/${only}/comments/clear-status`, { method: 'POST' }), null)
           toast(res.note ?? 'Status cleared — ticks reset. Comments are kept.')
         } else {
           const res = await guard(() => api('/api/comments/clear-status', { method: 'POST' }), null)
@@ -1798,10 +1848,8 @@ async function viewKanban() {
         }
         await refresh()
       } },
-    ...jiraButtons(S.boardScope === 'sheet'
-      ? { sheetId: S.sheetId, label: `Kanban — ${sheetName}` }
-      : { label: 'Kanban — all epics' }),
-    { label: '⬇ Export', onClick: (e) => exportMenu(e, S.boardScope === 'sheet' ? { sheetId: S.sheetId, scope: 'sheet' } : { scope: 'workbook' }) }])
+    ...jiraButtons({ label: `Kanban — ${epicSelLabel()}` }),
+    { label: '⬇ Export', onClick: (e) => exportMenu(e, S.epicSel.size === 1 ? { sheetId: [...S.epicSel][0], scope: 'sheet' } : { scope: 'workbook' }) }])
   filterBar(d.shown, d.total, ['labels', 'owners'])
   const bar = $('#subbar')
   bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
@@ -1811,6 +1859,7 @@ async function viewKanban() {
     bar.append(n)
   }
 
+  $('#view').classList.add('boardhost')
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')
@@ -2235,7 +2284,7 @@ async function viewAdmin() {
     body.append(el('p', 'hint', 'This dashboard holds the Jira token and the shared KPI, label and holiday catalogs, so it is the one enforced boundary in v1. Sign in to edit.'))
     const b = el('button', 'tb primary', 'Sign in'); b.onclick = adminLogin
     body.append(b)
-    body.append(el('div', 'note warn', 'In this demo the password is whatever you set during install — the installer used "correct-horse-battery-staple".'))
+    body.append(el('div', 'note warn', 'Default admin credentials: panacea / panacea. Change them after first sign-in.'))
     return
   }
   await admPanel(body)
@@ -2244,15 +2293,16 @@ async function viewAdmin() {
 function adminLogin() {
   modal((m, close) => {
     m.append(el('h3', null, 'Admin sign-in'))
-    const pw = el('input'); pw.type = 'password'; pw.placeholder = 'Admin password'
-    m.append(pw)
+    const un = el('input'); un.placeholder = 'Username'; un.autocomplete = 'username'
+    const pw = el('input'); pw.type = 'password'; pw.placeholder = 'Password'; pw.autocomplete = 'current-password'
+    m.append(el('label', null, 'Username'), un, el('label', null, 'Password'), pw)
     const note = el('div', 'note warn', 'Separate from the identity cookie, and short-lived — 1h idle.')
     m.append(note)
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
     const y = el('button', 'tb primary', 'Sign in')
     const submit = async () => {
-      try { await api('/api/admin/login', { method: 'POST', body: { password: pw.value } }); close(); S.admin = true; toast('Signed in'); viewAdmin() }
+      try { await api('/api/admin/login', { method: 'POST', body: { username: un.value, password: pw.value } }); close(); S.admin = true; toast('Signed in'); viewAdmin() }
       catch (e) { note.className = 'note err'; note.textContent = e.message }
     }
     pw.onkeydown = (e) => { if (e.key === 'Enter') submit() }

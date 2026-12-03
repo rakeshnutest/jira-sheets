@@ -432,7 +432,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Commit board — three columns (§8.3). */
-  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string; sheetIds?: string } }>(
     '/api/commit-board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -440,6 +440,7 @@ export function registerData(app: FastifyInstance) {
       const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
       const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       const wantKpis = (req.query.kpis ?? '').split(',').filter(Boolean)
+      const wantSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
 
       const rows = all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -448,6 +449,7 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate)
 
       const match = (r: ReturnType<typeof hydrate>) => {
+        if (wantSheets.length && !wantSheets.includes(r.sheetId)) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -493,7 +495,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Kanban — committed only (§8.4). */
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -502,18 +504,17 @@ export function registerData(app: FastifyInstance) {
       const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       // The board is committed work, with no escape hatch: an "include
       // everything" toggle made it stop answering the question it exists for.
-      // Scope to one epic, or across the whole workbook.
-      const sheetId = Number(req.query.sheetId ?? 0) || null
+      // Scope: any checked subset of epics; empty = every epic.
+      const ids = (req.query.sheetIds ?? req.query.sheetId ?? '')
+        .split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0)
 
-      const rows = all<RowRec>(
-        sheetId
-          ? `SELECT r.* FROM row r WHERE r.sheet_id=? AND r.deleted_at IS NULL
-               AND r.level NOT IN ('feat','epic') ORDER BY r.position`
-          : `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
-              WHERE s.workbook_id=? AND r.deleted_at IS NULL
-                AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
-        sheetId ?? wb.id,
+      let rows = all<RowRec>(
+        `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
+          WHERE s.workbook_id=? AND r.deleted_at IS NULL
+            AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
+        wb.id,
       ).map(hydrate)
+      if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
 
       const visible = rows.filter((r) => {
         if (r.committed !== 1) return false   // committed work only, always
@@ -531,8 +532,8 @@ export function registerData(app: FastifyInstance) {
           rows: visible.filter((r) => r.stage === s),
         })),
         committedOnly: true,
-        scope: sheetId ? 'sheet' : 'workbook',
-        sheetId,
+        scope: ids.length ? 'selection' : 'workbook',
+        sheetIds: ids,
         shown: visible.length,
         total: rows.length,
         notCommitted: rows.filter((r) => r.committed !== 1).length,

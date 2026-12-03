@@ -58,7 +58,7 @@ function restoreFilters() {
 
 const S = {
   boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
-  ganttScope: 'sheet', ganttColor: 'feat', ganttZoom: 'week',
+  ganttColor: 'feat', ganttZoom: 'week',
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
   epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
@@ -401,7 +401,7 @@ function renderRail() {
   }
   for (const s of shown) {
     const wrap = el('div')
-    const scoped = S.view === 'sheet' || (S.view === 'gantt' && S.ganttScope === 'sheet') || (S.view === 'kanban' && S.epicSel.size === 1 && S.epicSel.has(s.id))
+    const scoped = S.view === 'sheet' || ((S.view === 'gantt' || S.view === 'kanban') && S.epicSel.size === 1 && S.epicSel.has(s.id))
     const b = el('button', 'sheetitem' + (s.id === S.sheetId && scoped ? ' active' : ''))
     const nm = el('div', 'nm')
     nm.append(el('span', 't', s.name))
@@ -427,7 +427,7 @@ function renderRail() {
     const acts = el('div', 'sheetacts')
     for (const [label, title, run] of [
       ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('kanban') }],
-      ['▭ Gantt', `Gantt for ${s.name}`, () => { S.sheetId = s.id; S.ganttScope = 'sheet'; go('gantt') }],
+      ['▭ Gantt', `Gantt for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('gantt') }],
     ]) {
       const btn = el('button', 'tb mini', label)
       btn.title = title
@@ -454,7 +454,7 @@ function sheetMenu(anchor, s) {
     p.append(el('div', 'hd', s.name))
     const add = (label, fn) => { const b = el('button', null, label); b.onclick = () => { close(); fn() }; p.append(b) }
     add('Open sheet', () => { S.sheetId = s.id; go('sheet') })
-    add('Gantt for this epic', () => { S.sheetId = s.id; S.ganttScope = 'sheet'; go('gantt') })
+    add('Gantt for this epic', () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('gantt') })
     add('Rename epic…', () => modal((m, c) => {
       m.append(el('h3', null, 'Rename epic'))
       m.append(el('div', 'step', 'Renames the sheet and its epic row together.'))
@@ -537,7 +537,7 @@ async function viewSheet() {
     sheet.name, { el: el('span', 'ekey', sheet.epic_issue_key ?? 'not in Jira') }, 'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
     { label: '⊞ Kanban', onClick: () => { S.epicSel = new Set([S.sheetId]); go('kanban') } },
-    { label: '▭ Gantt', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
+    { label: '▭ Gantt', onClick: () => { S.epicSel = new Set([S.sheetId]); go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e) },
   ])
 
@@ -1775,8 +1775,13 @@ function exportTarget() {
     if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
     return { qs, what: S.view === 'kanban' ? 'this Kanban (current filters)' : S.view === 'pinned' ? 'the pinned cards' : 'the Commit board' }
   }
-  if (S.view === 'gantt' && S.ganttScope === 'global') {
-    return { qs: { scope: 'workbook' }, what: 'the global Gantt (all epics)' }
+  if (S.view === 'gantt' && S.epicSel.size !== 1) {
+    return { qs: { scope: 'workbook' }, what: 'the Gantt (selected epics)' }
+  }
+  if (S.view === 'gantt') {
+    const only = [...S.epicSel][0]
+    const sh = S.boot.sheets.find((x) => x.id === only)
+    return { qs: { sheetId: String(only) }, what: `this epic — ${sh?.name ?? ''}` }
   }
   const sheet = S.boot.sheets.find((x) => x.id === S.sheetId)
   return { qs: { sheetId: String(S.sheetId) }, what: `this epic — ${sheet?.name ?? ''}` }
@@ -1840,8 +1845,9 @@ async function refresh() {
 /** Epic multi-select: check and uncheck any set; empty selection = all. */
 function epicFilterButton() {
   const total = S.boot.sheets.length
-  const n = S.epicSel.size
-  const label = n === 0 ? 'Epics: all ▾' : n === 1
+  const none = S.epicSel.has(-1)
+  const n = [...S.epicSel].filter((x) => x > 0).length
+  const label = none ? 'Epics: none ▾' : n === 0 ? 'Epics: all ▾' : n === 1
     ? `Epic: ${S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name.slice(0, 16) ?? '1'} ▾`
     : `Epics: ${n}/${total} ▾`
   return {
@@ -1850,18 +1856,22 @@ function epicFilterButton() {
       p.style.minWidth = '260px'
       p.append(el('div', 'hd', 'Show epics'))
       for (const sh of S.boot.sheets) {
-        const checked = S.epicSel.size === 0 || S.epicSel.has(sh.id)
+        const checked = !S.epicSel.has(-1) && (S.epicSel.size === 0 || S.epicSel.has(sh.id))
         const b = el('button')
         b.append(el('span', null, checked ? '☑' : '☐'))
         b.append(el('span', null, sh.name))
         b.append(el('span', 'key', sh.epic_issue_key ?? ''))
         b.onclick = () => {
-          if (S.epicSel.size === 0) {
+          if (S.epicSel.has(-1)) {
+            // after "Uncheck all", the first check starts a fresh selection
+            S.epicSel = new Set([sh.id])
+          } else if (S.epicSel.size === 0) {
             // "all" → unchecking one means: everything except that one
             S.epicSel = new Set(S.boot.sheets.map((x) => x.id))
             S.epicSel.delete(sh.id)
           } else if (S.epicSel.has(sh.id)) {
             S.epicSel.delete(sh.id)
+            if (S.epicSel.size === 0) S.epicSel = new Set([-1])  // explicit none
           } else {
             S.epicSel.add(sh.id)
             if (S.epicSel.size === S.boot.sheets.length) S.epicSel.clear()  // all checked = all
@@ -1880,6 +1890,45 @@ function epicFilterButton() {
   }
 }
 const epicSelParam = () => (S.epicSel.size ? [...S.epicSel].join(',') : '')
+function epicFilterNode() {
+  const o = epicFilterButton()
+  const b = el('button', 'tb', o.label)
+  b.setAttribute('aria-pressed', String(o.pressed))
+  b.onclick = o.onClick
+  return b
+}
+function featFilterNode(feats) {
+  const sel = S.featSel
+  const nf = [...sel].filter((x) => x > 0).length
+  const b = el('button', 'tb', sel.has(-1) ? 'FEATs: none ▾' : nf ? `FEATs: ${nf} ▾` : 'FEATs: all ▾')
+  b.setAttribute('aria-pressed', String(sel.size > 0))
+  b.onclick = (e) => popover(e.currentTarget, (p, close) => {
+    p.style.minWidth = '280px'
+    p.append(el('div', 'hd', 'Show FEATs'))
+    for (const f of feats) {
+      const checked = !sel.has(-1) && (sel.size === 0 || sel.has(f.id))
+      const btn = el('button')
+      btn.append(el('span', null, checked ? '☑' : '☐'))
+      const dot = el('span', 'bar-dot'); dot.style.background = f.bar_color ? `var(--${f.bar_color})` : 'var(--border)'
+      btn.append(dot)
+      btn.append(el('span', null, f.summary.slice(0, 30)))
+      btn.append(el('span', 'key', S.boot.sheets.find((x) => x.id === f.sheet_id)?.short_code ?? ''))
+      btn.onclick = () => {
+        if (sel.has(-1)) { S.featSel = new Set([f.id]) }
+        else if (sel.size === 0) { S.featSel = new Set(feats.map((x) => x.id)); S.featSel.delete(f.id) }
+        else if (sel.has(f.id)) { sel.delete(f.id); if (sel.size === 0) S.featSel = new Set([-1]) }
+        else { sel.add(f.id); if (sel.size === feats.length) sel.clear() }
+        close(); go('gantt')
+      }
+      p.append(btn)
+    }
+    p.append(el('div', 'sep'))
+    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go('gantt') }
+    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go('gantt') }
+    p.append(allB, noneB)
+  })
+  return b
+}
 const epicSelLabel = () => S.epicSel.size === 0 ? 'all epics'
   : S.epicSel.size === 1 ? (S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name ?? '1 epic')
   : `${S.epicSel.size} epics`
@@ -2206,53 +2255,49 @@ function buildGanttFilterBar(d, shownCount) {
     })
     return b
   }
-  if (S.ganttScope === 'global') {
-    const o = epicFilterButton()
-    const b = el('button', 'tb', o.label)
-    b.setAttribute('aria-pressed', String(o.pressed))
-    b.onclick = o.onClick
-    fb.append(b)
-  }
-  fb.append(mkPick('FEATs', d.feats ?? [], S.featSel, (f) => f.id,
-    (f) => `${(S.boot.sheets.find((x) => x.id === f.sheet_id)?.short_code ?? '')}  ${f.summary.slice(0, 30)}`))
   fb.append(mkPick('Labels', S.boot.labels, S.filters.labels, (l) => l.name, (l) => l.name))
   fb.append(mkPick('Owner', S.boot.people, S.filters.owners, (p2) => p2.username, (p2) => p2.display_name))
-  const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + (S.ganttScope === 'global' ? S.epicSel.size : 0)
+  const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
   const cnt = el('span', null, `${shownCount} bars shown${active ? ' · filtered · saved' : ''}`)
   if (active) cnt.title = 'These filters persist across tabs and reloads'
   fb.append(cnt)
   if (active) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); if (S.ganttScope === 'global') S.epicSel.clear(); go('gantt') }
+    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); S.epicSel.clear(); go('gantt') }
     fb.append(c)
   }
   return fb
 }
 
 async function viewGantt() {
-  const qs = new URLSearchParams({ scope: S.ganttScope })
-  if (S.ganttScope === 'sheet') { qs.set('sheetId', S.sheetId); qs.set('pull', 'all') } else qs.set('pull', 'feat')
-  if (S.epicSel.size && S.ganttScope === 'global') qs.set('sheetIds', [...S.epicSel].join(','))
+  // One epic checked → the full task tree for it. Several (or all) → FEAT
+  // rollup, where cross-epic lines are the point. No separate scope toggle:
+  // the Epics dropdown IS the scope.
+  const realEpics = [...S.epicSel].filter((x) => x > 0)
+  const singleEpic = !S.epicSel.has(-1) && realEpics.length === 1 ? realEpics[0] : null
+  const qs = new URLSearchParams(singleEpic
+    ? { scope: 'sheet', sheetId: String(singleEpic), pull: 'all' }
+    : { scope: 'global', pull: 'feat' })
+  if (!singleEpic && S.epicSel.size) qs.set('sheetIds', [...S.epicSel].join(','))
   if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.ganttKanbanOnly) {
-    qs.set('committedOnly', '1')
-    if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
-    if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  }
+  if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
   const d = await api('/api/gantt?' + qs)
-  const sheetName = S.boot.sheets.find((s) => s.id === S.sheetId)?.name ?? ''
-  topbar(['▭ Gantt', { el: el('span', 'ekey', S.ganttScope === 'global' ? 'global · FEATs across every epic' : sheetName) }, 'spacer',
-    { label: 'This epic', pressed: S.ganttScope === 'sheet', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
-    { label: 'Global (FEATs)', pressed: S.ganttScope === 'global', onClick: () => { S.ganttScope = 'global'; go('gantt') } },
+  topbar(['▭ Gantt',
+    { el: el('span', 'ekey', singleEpic
+      ? `${S.boot.sheets.find((x) => x.id === singleEpic)?.name ?? ''} · task detail`
+      : `${epicSelLabel()} · FEAT rollup — check a single epic for task detail`) },
+    'spacer',
+    { el: epicFilterNode() },
+    { el: featFilterNode(d.feats ?? []) },
     { label: '⊞ Kanban items', pressed: S.ganttKanbanOnly,
       title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
       onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt') } },
     { label: '⟳ Recompute', onClick: async () => { const r = await api('/api/schedule/recompute', { method: 'POST' }); toast(`Recomputed ${r.updated} rows · ${r.criticalPath.length} critical`); go('gantt') } },
-    ...jiraButtons(S.ganttScope === 'sheet'
-      ? { sheetId: S.sheetId, label: `Gantt — ${sheetName}` }
-      : { label: 'Gantt — all epics' }),
+    ...jiraButtons(singleEpic
+      ? { sheetId: singleEpic, label: `Gantt — ${S.boot.sheets.find((x) => x.id === singleEpic)?.name ?? ''}` }
+      : { label: `Gantt — ${epicSelLabel()}` }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
 
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''

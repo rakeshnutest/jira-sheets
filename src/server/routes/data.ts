@@ -444,7 +444,9 @@ export function registerData(app: FastifyInstance) {
       const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
       const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       const wantKpis = (req.query.kpis ?? '').split(',').filter(Boolean)
-      const wantSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const cbRaw = (req.query.sheetIds ?? '').split(',').map(Number)
+      const cbNone = cbRaw.includes(-1)
+      const wantSheets = cbRaw.filter((n) => n > 0)
 
       const rows = all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -453,6 +455,7 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate)
 
       const match = (r: ReturnType<typeof hydrate>) => {
+        if (cbNone) return false
         if (wantSheets.length && !wantSheets.includes(r.sheetId)) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
@@ -509,8 +512,9 @@ export function registerData(app: FastifyInstance) {
       // The board is committed work, with no escape hatch: an "include
       // everything" toggle made it stop answering the question it exists for.
       // Scope: any checked subset of epics; empty = every epic.
-      const ids = (req.query.sheetIds ?? req.query.sheetId ?? '')
-        .split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      const rawIds = (req.query.sheetIds ?? req.query.sheetId ?? '').split(',').map(Number)
+      const selectedNone = rawIds.includes(-1)   // explicit "Uncheck all"
+      const ids = rawIds.filter((n) => Number.isInteger(n) && n > 0)
 
       let rows = all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -518,7 +522,8 @@ export function registerData(app: FastifyInstance) {
             AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
         wb.id,
       ).map(hydrate)
-      if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
+      if (selectedNone) rows = []
+      else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
       // The pinned board is the hand-picked set: pinned cards regardless of
       // commit state — you pinned it because you want eyes on it.
       const pinnedOnly = req.query.pinned === '1'
@@ -607,8 +612,11 @@ export function registerData(app: FastifyInstance) {
 
       // ---- data filters: epic / FEAT / label / owner ----------------------
       // A matching task keeps its ancestors, so the tree never shows orphans.
-      const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
-      const fFeats = (req.query.featIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const gRaw = (req.query.sheetIds ?? '').split(',').map(Number)
+      const fRaw = (req.query.featIds ?? '').split(',').map(Number)
+      const fSheets = gRaw.filter((n) => n > 0)
+      const fFeats = fRaw.filter((n) => n > 0)
+      if (gRaw.includes(-1) || fRaw.includes(-1)) rows = []   // explicit none
       const fLabels2 = (req.query.labels ?? '').split(',').filter(Boolean)
       const fOwners2 = (req.query.owners ?? '').split(',').filter(Boolean)
       if (fSheets.length) rows = rows.filter((r) => fSheets.includes(r.sheetId))

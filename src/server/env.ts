@@ -64,6 +64,7 @@ export const env = {
   jiraPatBootstrap: pick('jira-pat', 'JIRASHEETS_JIRA_PAT', ''),
   /** Same treatment for the GitHub token: read once, sealed, never echoed. */
   gitTokenBootstrap: pick('git-token', 'JIRASHEETS_GIT_TOKEN', ''),
+  gitUserBootstrap: pick('git-user', 'JIRASHEETS_GIT_USER', ''),
   componentBootstrap: pick('component', 'JIRASHEETS_COMPONENT', ''),
   subcomponentBootstrap: pick('subcomponent', 'JIRASHEETS_SUBCOMPONENT', ''),
   adminPassword: pick('admin-password', 'JIRASHEETS_ADMIN_PASSWORD', ''),

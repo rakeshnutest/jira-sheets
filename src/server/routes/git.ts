@@ -56,7 +56,7 @@ async function gh<T>(path: string, token: string): Promise<T> {
  * banner instead of an outage. The token itself is sealed and never
  * readable back through any route.
  */
-export async function saveGhToken(token: string): Promise<{ login: string; expiresAt: number | null }> {
+export async function saveGhToken(token: string, expectedLogin?: string): Promise<{ login: string; expiresAt: number | null }> {
   const res = await fetch('https://api.github.com/user', {
     headers: {
       authorization: `Bearer ${token}`,
@@ -71,6 +71,14 @@ export async function saveGhToken(token: string): Promise<{ login: string; expir
     throw Object.assign(new Error(msg), { status: res.status })
   }
   const me = await res.json() as { login: string }
+  // Catch the classic mistake — pasting a token from the wrong account —
+  // BEFORE anything is stored.
+  if (expectedLogin && me.login.toLowerCase() !== expectedLogin.trim().toLowerCase()) {
+    throw Object.assign(
+      new Error(`That token belongs to "${me.login}", not "${expectedLogin.trim()}" — check which account created it.`),
+      { status: 400 },
+    )
+  }
   // e.g. "2027-01-15 12:00:00 UTC" on fine-grained tokens; absent on classic ones
   const expHdr = res.headers.get('github-authentication-token-expiration')
   const expiresAt = expHdr ? (Date.parse(expHdr.replace(' UTC', 'Z').replace(' ', 'T')) || null) : null
@@ -93,7 +101,7 @@ export async function bootstrapGitToken() {
   if (!env.gitTokenBootstrap) return
   if (get('SELECT 1 FROM git_token WHERE id=1')) return
   try {
-    const r = await saveGhToken(env.gitTokenBootstrap)
+    const r = await saveGhToken(env.gitTokenBootstrap, env.gitUserBootstrap || undefined)
     log.info('github token configured from bootstrap value', { login: r.login })
   } catch (e) {
     log.warn('bootstrap GitHub token failed verification — set it in the Git dashboard', { reason: String((e as Error).message) })
@@ -263,11 +271,11 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
   })
 
   /** Rotate the token: validated against /user BEFORE it replaces anything. */
-  app.put<{ Body: { token: string } }>('/api/git/token', { preHandler: requireAdmin }, async (req, reply) => {
+  app.put<{ Body: { token: string; expectedLogin?: string } }>('/api/git/token', { preHandler: requireAdmin }, async (req, reply) => {
     const token = (req.body?.token ?? '').trim()
     if (!token) return reply.code(400).send({ error: { code: 'missing', message: 'token is required' } })
     try {
-      const r = await saveGhToken(token)
+      const r = await saveGhToken(token, req.body?.expectedLogin)
       return { ok: true, ghLogin: r.login, expiresAt: r.expiresAt }
     } catch (e) {
       return reply.code(400).send({ error: { code: 'verify_failed', message: String((e as Error).message) } })
@@ -279,7 +287,7 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
    * no token exists. Once one is set, every change goes through the
    * admin-gated rotation above.
    */
-  app.post<{ Body: { token: string } }>('/api/setup/git-token', async (req, reply) => {
+  app.post<{ Body: { token: string; expectedLogin?: string } }>('/api/setup/git-token', async (req, reply) => {
     if (get('SELECT 1 FROM git_token WHERE id=1')) {
       return reply.code(409).send({
         error: { code: 'already_set', message: 'A GitHub token is already configured — rotate it from the Git dashboard (admin).' },
@@ -288,7 +296,7 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
     const token = (req.body?.token ?? '').trim()
     if (!token) return reply.code(400).send({ error: { code: 'missing', message: 'token is required' } })
     try {
-      const r = await saveGhToken(token)
+      const r = await saveGhToken(token, req.body?.expectedLogin)
       return { ok: true, ghLogin: r.login, expiresAt: r.expiresAt }
     } catch (e) {
       return reply.code(400).send({ error: { code: 'verify_failed', message: String((e as Error).message) } })

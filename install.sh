@@ -21,6 +21,7 @@ JIRA_URL="${JIRASHEETS_JIRA_URL:-}"
 JIRA_PAT="${JIRASHEETS_JIRA_PAT:-}"
 JIRA_EMAIL="${JIRASHEETS_JIRA_EMAIL:-}"
 GIT_TOKEN="${JIRASHEETS_GIT_TOKEN:-}"
+GIT_USER="${JIRASHEETS_GIT_USER:-}"
 COMPONENT="${JIRASHEETS_COMPONENT:-}"
 SUBCOMPONENT="${JIRASHEETS_SUBCOMPONENT:-}"
 ADMIN_PASSWORD="${JIRASHEETS_ADMIN_PASSWORD:-}"
@@ -46,6 +47,7 @@ Options
   --jira-pat TOKEN         Jira Personal Access Token (consumed once, then encrypted)
   --jira-email ADDR        your Jira account email (recorded; used for Basic auth if needed)
   --git-token TOKEN        GitHub token for the Git dashboard (optional; encrypted, never shown)
+  --git-user LOGIN         your GitHub username — the token is checked to belong to it
   --component NAME         default Jira Component — stamped on every new epic, inherited down
   --subcomponent NAME      default Sub-component, same treatment
   --admin-password PW      gates the admin dashboard
@@ -69,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --jira-pat) JIRA_PAT="${2:?}"; shift 2 ;;
     --jira-email) JIRA_EMAIL="${2:?}"; shift 2 ;;
     --git-token) GIT_TOKEN="${2:?}"; shift 2 ;;
+    --git-user) GIT_USER="${2:?}"; shift 2 ;;
     --component) COMPONENT="${2:?}"; shift 2 ;;
     --subcomponent) SUBCOMPONENT="${2:?}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:?}"; shift 2 ;;
@@ -373,11 +376,24 @@ if [[ "$H_JIRA" == "0" && $NON_INTERACTIVE -eq 0 ]]; then
       echo "  Personal Access Token  (supplied)"
     fi
   fi
-  if [[ -z "$GIT_TOKEN" ]]; then
-    read -rs -p "  GitHub token for the Git dashboard (hidden, Enter to skip): " GIT_TOKEN
-    echo
+fi
+
+# ---- GitHub configuration ---------------------------------------------------
+# The Git dashboard's twin of the Jira block: login + token, verified against
+# each other before anything is stored. Both optional — Enter skips.
+if [[ $NON_INTERACTIVE -eq 0 && ( -z "$GIT_TOKEN" || -z "$GIT_USER" ) ]]; then
+  echo
+  printf '%sConfigure GitHub%s  %s(for the Git dashboard — Enter to skip)%s\n' "$B" "$N" "$D" "$N"
+  if [[ -z "$GIT_USER" ]]; then
+    read -r -p "  GitHub username    : " GIT_USER
   else
-    echo "  GitHub token        (supplied)"
+    echo "  GitHub username    $GIT_USER"
+  fi
+  if [[ -z "$GIT_TOKEN" && -n "$GIT_USER" ]]; then
+    read -rs -p "  GitHub token (hidden): " GIT_TOKEN
+    echo
+  elif [[ -n "$GIT_TOKEN" ]]; then
+    echo "  GitHub token       (supplied)"
   fi
 fi
 
@@ -397,15 +413,35 @@ if [[ -n "$JIRA_URL" && -n "$JIRA_PAT" && "$H_JIRA" == "0" ]]; then
 fi
 
 if [[ -n "$GIT_TOKEN" ]]; then
-  # First-boot-only route: verified against GitHub before storing, sealed at
-  # rest, and never echoed — the value exists only in this process's memory.
-  if curl -fsS --max-time 20 -X POST "http://localhost:$PORT/api/setup/git-token" \
-      -H 'content-type: application/json' \
-      -d "$(GIT_TOKEN="$GIT_TOKEN" node -e 'process.stdout.write(JSON.stringify({token:process.env.GIT_TOKEN}))')" \
-      -o /tmp/js_git.$$ 2>/dev/null; then
+  # Verified against GitHub (and against the given username) before storing;
+  # sealed at rest, never echoed. First boot uses the open setup route; on a
+  # re-run with a token already present, it rotates through the admin route —
+  # the same add-then-update lifecycle as the Jira PAT.
+  GIT_BODY="$(GIT_TOKEN="$GIT_TOKEN" GIT_USER="$GIT_USER" node -e 'process.stdout.write(JSON.stringify({token:process.env.GIT_TOKEN,expectedLogin:process.env.GIT_USER||undefined}))')"
+  GIT_HTTP=$(curl -s --max-time 20 -X POST "http://localhost:$PORT/api/setup/git-token" \
+      -H 'content-type: application/json' -d "$GIT_BODY" -o /tmp/js_git.$$ -w '%{http_code}')
+  if [[ "$GIT_HTTP" == "200" ]]; then
     ok "github token" "$(node -e 'const r=require("/tmp/js_git.'"$$"'");console.log(`verified as ${r.ghLogin}`)' 2>/dev/null || echo configured)"
+  elif [[ "$GIT_HTTP" == "409" ]]; then
+    # already configured → rotate via the admin session
+    ADMIN_PW_TRY="${ADMIN_PASSWORD:-panacea}"
+    if curl -s --max-time 10 -c /tmp/js_adm.$$ -X POST "http://localhost:$PORT/api/admin/login" \
+        -H 'content-type: application/json' \
+        -d "$(PW="$ADMIN_PW_TRY" node -e 'process.stdout.write(JSON.stringify({username:"panacea",password:process.env.PW}))')" \
+        -o /dev/null -w '%{http_code}' | grep -q 200; then
+      GIT_HTTP2=$(curl -s --max-time 20 -b /tmp/js_adm.$$ -X PUT "http://localhost:$PORT/api/git/token" \
+          -H 'content-type: application/json' -d "$GIT_BODY" -o /tmp/js_git.$$ -w '%{http_code}')
+      if [[ "$GIT_HTTP2" == "200" ]]; then
+        ok "github token" "rotated — $(node -e 'const r=require("/tmp/js_git.'"$$"'");console.log(`verified as ${r.ghLogin}`)' 2>/dev/null || echo updated)"
+      else
+        warn "github token" "$(node -e 'const r=require("/tmp/js_git.'"$$"'");console.log(r.error?.message??"rotation failed")' 2>/dev/null || echo 'rotation failed — use the Git dashboard')"
+      fi
+    else
+      warn "github token" "already set; admin sign-in failed, so it was left unchanged — rotate in the Git dashboard"
+    fi
+    rm -f /tmp/js_adm.$$
   else
-    warn "github token" "did not verify — set it later in the Git dashboard"
+    warn "github token" "$(node -e 'const r=require("/tmp/js_git.'"$$"'");console.log(r.error?.message??"did not verify")' 2>/dev/null || echo 'did not verify — set it later in the Git dashboard')"
   fi
   rm -f /tmp/js_git.$$
 fi

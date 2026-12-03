@@ -272,6 +272,13 @@ td.dur{text-align:right;font:11px var(--mono)}
 
 /* ===== gantt ===== */
 #gantt{display:flex;height:100%;min-height:0}
+/* The Gantt host is a column: chart fills, the filter bar and legend stay
+   PINNED at the bottom — height:100% on the chart was pushing them below the
+   fold, which read as "there are no filters". */
+#view.gantthost{display:flex;flex-direction:column;overflow:hidden}
+.gantthost #gantt{flex:1;min-height:0;height:auto}
+.gantthost .selbar{flex:none}
+.gantthost .empty{flex:1}
 #gleft{flex:none;border-right:1px solid var(--border);overflow:hidden;background:var(--bg)}
 #gright{flex:1;overflow:auto;min-width:0;background:var(--bg)}
 /* Faint striping continues past the last bar so the chart reads as a surface

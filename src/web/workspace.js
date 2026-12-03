@@ -480,7 +480,7 @@ function sheetMenu(anchor, s) {
 async function go(view) {
   hideHover()
   saveFilters()
-  $('#view').classList.remove('boardhost')
+  $('#view').classList.remove('boardhost', 'gantthost')
   S.view = view
   renderRail()
   $('#epic').hidden = true; $('#subbar').hidden = true
@@ -2290,6 +2290,7 @@ async function viewGantt() {
   if (!dated.length) {
     const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
     $('#view').innerHTML = ''
+    $('#view').classList.add('gantthost')
     $('#view').append(el('div', 'empty', active
       ? 'No bars match the current filters — clear or loosen them below.'
       : 'Nothing scheduled yet.'))
@@ -2449,7 +2450,9 @@ async function viewGantt() {
   right.append(svg); host.append(left, right)
   right.onscroll = () => { left.scrollTop = right.scrollTop }
   left.style.cssText = 'height:100%;overflow-y:hidden'
-  $('#view').innerHTML = ''; $('#view').append(host)
+  $('#view').innerHTML = ''
+  $('#view').classList.add('gantthost')
+  $('#view').append(host)
 
   // (filter bar is built by buildGanttFilterBar below, so the zero-result
   //  state still shows it — a filter you cannot see is a filter you cannot

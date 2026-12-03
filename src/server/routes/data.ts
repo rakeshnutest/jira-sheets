@@ -1,5 +1,8 @@
 /** Read + mutate APIs for the sheet, commit board, Kanban and Gantt (SPEC §11). */
 import type { FastifyInstance } from 'fastify'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { existsSync, writeFileSync } from 'node:fs'
 import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute, previewShift, loadCalendar, workingDaysInclusive, parse as parseIso } from '../schedule.ts'
 import { isDemo } from './demo.ts'
@@ -549,7 +552,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Gantt (§8.5). scope=sheet|global; FEAT-activity rollup for global. */
-  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string } }>(
     '/api/gantt',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -598,6 +601,44 @@ export function registerData(app: FastifyInstance) {
           let p = r.parentId
           let guard = 0
           while (p && guard++ < 10) { keep.add(p); p = rows.find((x) => x.id === p)?.parentId ?? null }
+        }
+        rows = rows.filter((r) => keep.has(r.id))
+      }
+
+      // ---- data filters: epic / FEAT / label / owner ----------------------
+      // A matching task keeps its ancestors, so the tree never shows orphans.
+      const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const fFeats = (req.query.featIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const fLabels2 = (req.query.labels ?? '').split(',').filter(Boolean)
+      const fOwners2 = (req.query.owners ?? '').split(',').filter(Boolean)
+      if (fSheets.length) rows = rows.filter((r) => fSheets.includes(r.sheetId))
+      if (fFeats.length) {
+        // the chosen FEATs' whole subtrees, plus their epic rows for context
+        const keep = new Set<number>()
+        for (const r of rows) {
+          const fid = r.level === 'feat' ? r.id : featAncestor.get(r.id) ?? null
+          if (fid && fFeats.includes(fid)) keep.add(r.id)
+        }
+        for (const r of rows) if (r.level === 'epic' && rows.some((x) => keep.has(x.id) && x.sheetId === r.sheetId)) keep.add(r.id)
+        rows = rows.filter((r) => keep.has(r.id))
+      }
+      if (fLabels2.length || fOwners2.length) {
+        const leafOk = (r: ReturnType<typeof hydrate>) => {
+          if (fLabels2.length && !fLabels2.some((l) => r.labels.includes(l))) return false
+          if (fOwners2.length) {
+            const o = (r.values['owner'] as { name?: string } | null)?.name
+            if (!o || !fOwners2.includes(o)) return false
+          }
+          return true
+        }
+        const keep = new Set<number>()
+        for (const r of rows) {
+          if (r.level === 'epic' || r.level === 'feat') continue
+          if (!leafOk(r)) continue
+          keep.add(r.id)
+          let pid = r.parentId
+          let guard = 0
+          while (pid && guard++ < 10) { keep.add(pid); pid = rows.find((x) => x.id === pid)?.parentId ?? null }
         }
         rows = rows.filter((r) => keep.has(r.id))
       }
@@ -656,6 +697,14 @@ export function registerData(app: FastifyInstance) {
         holidays: all<{ date: string; label: string | null }>(
           'SELECT date, label FROM calendar_exception WHERE working=0 ORDER BY date',
         ),
+        // the unfiltered FEAT list, so the picker can offer what is hidden
+        feats: all<{ id: number; summary: string; sheet_id: number; bar_color: string | null }>(
+          scope === 'global'
+            ? `SELECT r.id, r.summary, r.sheet_id, r.bar_color FROM row r JOIN sheet s ON s.id=r.sheet_id
+                 WHERE s.workbook_id=? AND r.level='feat' AND r.deleted_at IS NULL ORDER BY s.position, r.position`
+            : `SELECT id, summary, sheet_id, bar_color FROM row WHERE sheet_id=? AND level='feat' AND deleted_at IS NULL ORDER BY position`,
+          scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
+        ),
         criticalCount: rows.filter((r) => r.critical).length,
         undated: rows.filter((r) => !r.start).length,
         overdueCount: rows.filter((r) => r.overdue).length,
@@ -671,9 +720,110 @@ export function registerData(app: FastifyInstance) {
     return { ok: true, ...res }
   })
 
+  /* ---------------- Jira push payloads: integration-ready JSON ------------ */
+
+  /**
+   * Every push, expressed as the exact Jira REST calls it implies — method,
+   * path, JSON body (§6.4/§6.5). Unresolved instance ids appear as their
+   * __TODO_*__ placeholders, so the file doubles as the integration map:
+   * replay these against a real Jira once the ids in config/jira.instance.ts
+   * are filled in.
+   */
+  app.get<{ Querystring: { rowId?: string; sheetId?: string; save?: string } }>(
+    '/api/push/payloads',
+    async (req, reply) => {
+      const wb = get<{ id: number; jira_project_key: string }>(
+        'SELECT id, jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+      )
+      if (!wb) return reply.code(404).send({ error: { code: 'no_workbook', message: 'No workbook' } })
+      const rowFilter = Number(req.query.rowId ?? 0) || null
+      const sheetFilter = Number(req.query.sheetId ?? 0) || null
+      const sheets = all<{ id: number; name: string; epic_issue_key: string | null }>(
+        sheetFilter ? 'SELECT id,name,epic_issue_key FROM sheet WHERE id=?' : 'SELECT id,name,epic_issue_key FROM sheet WHERE archived_at IS NULL ORDER BY position',
+        ...(sheetFilter ? [sheetFilter] : []),
+      )
+      type Op = { op: string; rowId: number; key: string | null; summary: string; method: string; path: string; body: unknown }
+      const ops: Op[] = []
+      const TYPE: Record<string, string> = {
+        epic: '__TODO_ISSUETYPE_EPIC__', feat: '__TODO_ISSUETYPE_FEAT__',
+        task: '__TODO_ISSUETYPE_TASK__', subtask: '__TODO_ISSUETYPE_SUBTASK__',
+      }
+      for (const sh of sheets) {
+        for (const r of sheetRows(sh.id)) {
+          if (rowFilter && r.id !== rowFilter) continue
+          const fieldsOf = () => {
+            const f: Record<string, unknown> = {}
+            const pri = r.values['priority'] as { value?: string } | null
+            if (pri?.value) f['priority'] = { name: pri.value }
+            const own = r.values['owner'] as { name?: string } | null
+            if (own?.name) f['assignee'] = { name: own.name }   // DC uses name, not accountId
+            if (r.end) f['duedate'] = r.end
+            if (r.labels.length) f['labels'] = r.labels
+            if (r.description) f['description'] = r.description
+            return f
+          }
+          if (!r.issueKey) {
+            ops.push({
+              op: 'create', rowId: r.id, key: null, summary: r.summary,
+              method: 'POST', path: '/rest/api/2/issue',
+              body: {
+                fields: {
+                  project: { key: wb.jira_project_key },
+                  issuetype: { id: TYPE[r.level] ?? TYPE['task'] },
+                  summary: r.summary,
+                  ...(r.level === 'epic' ? { '__TODO_CF_EPIC_NAME__': r.summary } : {}),
+                  ...(r.level !== 'epic' && sh.epic_issue_key ? { '__TODO_CF_EPIC_LINK__': sh.epic_issue_key } : {}),
+                  ...fieldsOf(),
+                },
+              },
+            })
+          } else if (r.dirty > 0) {
+            ops.push({
+              op: 'update', rowId: r.id, key: r.issueKey, summary: r.summary,
+              method: 'PUT', path: `/rest/api/2/issue/${r.issueKey}`,
+              body: { fields: { summary: r.summary, ...fieldsOf() } },
+            })
+          }
+          if (r.issueKey && r.stage && r.stage !== 'to_start') {
+            ops.push({
+              op: 'transition', rowId: r.id, key: r.issueKey, summary: r.summary,
+              method: 'POST', path: `/rest/api/2/issue/${r.issueKey}/transitions`,
+              body: { transition: { id: `__TODO_TRANSITION_${r.stage.toUpperCase()}__` } },
+            })
+          }
+          for (const c of all<{ body: string }>(
+            "SELECT body FROM comment WHERE row_id=? AND post_state='pending'", r.id,
+          )) {
+            ops.push({
+              op: 'comment', rowId: r.id, key: r.issueKey, summary: r.summary,
+              method: 'POST', path: `/rest/api/2/issue/${r.issueKey ?? '<create-first>'}/comment`,
+              body: { body: c.body },
+            })
+          }
+        }
+      }
+      const doc = {
+        generatedAt: new Date().toISOString(),
+        note: 'Replay against Jira DC REST v2. __TODO_*__ values come from config/jira.instance.ts — run `npm run jira:doctor -- --write` to resolve them.',
+        baseUrlHeaderExample: { authorization: 'Bearer <PAT>', 'content-type': 'application/json' },
+        operationCount: ops.length,
+        operations: ops,
+      }
+      if (req.query.save === '1') {
+        const dir = join(homedir(), 'Downloads')
+        let file = join(dir, 'chia-jira-payloads.json')
+        let n = 1
+        while (existsSync(file)) file = join(dir, `chia-jira-payloads-${n++}.json`)
+        writeFileSync(file, JSON.stringify(doc, null, 2), 'utf8')
+        return { ok: true, path: file, operationCount: ops.length }
+      }
+      return doc
+    },
+  )
+
   /* ---------------- export (§9): the full picture, one row per item ------- */
 
-  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; pinned?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; pinned?: string; save?: string } }>(
     '/api/export',
     async (req, reply) => {
       const fmt = (req.query.format ?? 'csv').toLowerCase()
@@ -809,14 +959,28 @@ export function registerData(app: FastifyInstance) {
         }
       }
 
+      // ?save=1 → write straight into the user's Downloads folder. This app
+      // runs on the user's own machine, and browser download managers (and
+      // especially automation profiles) are the single least reliable link in
+      // the chain — a file on disk with a printed path cannot be argued with.
+      const saveLocal = req.query.save === '1'
       const name = view === 'board' ? 'kanban-board'
         : view ? `${view}-board`
         : scope === 'workbook' ? 'workbook'
         : sheets[0]!.name.replace(/\W+/g, '-').toLowerCase()
-      const send = (body: string, type: string, ext: string) =>
-        reply.header('content-type', type)
+      const send = (body: string, type: string, ext: string) => {
+        if (saveLocal) {
+          const dir = join(homedir(), 'Downloads')
+          let file = join(dir, `chia-${name}.${ext}`)
+          let n = 1
+          while (existsSync(file)) file = join(dir, `chia-${name}-${n++}.${ext}`)
+          writeFileSync(file, body, 'utf8')
+          return reply.send({ ok: true, path: file, bytes: Buffer.byteLength(body, 'utf8') })
+        }
+        return reply.header('content-type', type)
           .header('content-disposition', `attachment; filename="chia-${name}.${ext}"`)
           .send(body)
+      }
       const cols = [...new Set(data.flatMap((d) => Object.keys(d)))]
 
       if (fmt === 'json') {

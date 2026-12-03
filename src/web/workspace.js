@@ -38,6 +38,7 @@ function saveFilters() {
       owners: [...S.filters.owners],
       kpis: [...S.filters.kpis],
       epics: [...S.epicSel],
+      feats: [...S.featSel],
     }))
   } catch { /* storage full or blocked — filters just become session-only */ }
 }
@@ -51,6 +52,7 @@ function restoreFilters() {
     S.filters.owners = new Set(f.owners ?? [])
     S.filters.kpis = new Set(f.kpis ?? [])
     S.epicSel = new Set(f.epics ?? [])
+    S.featSel = new Set(f.feats ?? [])
   } catch { /* corrupt state is worth less than a clean start */ }
 }
 
@@ -59,7 +61,7 @@ const S = {
   ganttScope: 'sheet', ganttColor: 'feat', ganttZoom: 'week',
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
-  epicSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
+  epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
@@ -1722,6 +1724,31 @@ function pushDialog(target) {
       ? 'Demo mode: there is no Jira instance. This marks the pending changes as pushed and assigns placeholder keys so you can see the state transition — it sends nothing.'
       : 'The Jira write path lands in M4. Nothing will be sent.'
     m.append(note)
+    const jrow = el('div', 'inline')
+    const pv = el('button', 'tb', '{ } Preview Jira JSON')
+    pv.title = 'Every operation this push implies, as exact Jira REST calls'
+    pv.onclick = async () => {
+      const qs = target.rowId ? { rowId: target.rowId } : target.sheetId ? { sheetId: target.sheetId } : {}
+      const doc = await guard(() => api('/api/push/payloads?' + new URLSearchParams(qs)), null)
+      modal((m2, c2) => {
+        m2.style.width = 'min(760px,94vw)'
+        m2.append(el('h3', null, `Jira payloads — ${doc.operationCount} operation${doc.operationCount === 1 ? '' : 's'}`))
+        m2.append(el('div', 'step', 'Method, path and JSON body for each call. __TODO_*__ ids resolve via config/jira.instance.ts.'))
+        const pre = el('pre')
+        pre.style.cssText = 'font:11px var(--mono);background:var(--bg-sub);border:1px solid var(--border);border-radius:7px;padding:10px;max-height:46vh;overflow:auto;white-space:pre-wrap'
+        pre.textContent = JSON.stringify(doc.operations, null, 2)
+        m2.append(pre)
+        const a2 = el('div', 'acts')
+        const x2 = el('button', 'tb', 'Close'); x2.onclick = () => { c2(); pushDialog(target) }
+        const sv = el('button', 'tb primary', 'Save JSON to Downloads')
+        sv.onclick = async () => {
+          const r = await guard(() => api('/api/push/payloads?' + new URLSearchParams({ ...qs, save: '1' })), null)
+          toast(`Saved: ${r.path} — ${r.operationCount} operations`, 'ok', 8000)
+        }
+        a2.append(x2, sv); m2.append(a2)
+      })
+    }
+    jrow.append(pv); m.append(jrow)
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
     const y = el('button', 'tb primary', S.boot.demo ? 'Simulate push' : 'Push to Jira')
@@ -1764,22 +1791,29 @@ function exportTarget() {
 async function downloadExport(fmt, qs, what) {
   toast(`Preparing ${fmt.toUpperCase()} of ${what}…`, 'warn', 15000)
   try {
+    // First choice: the server writes straight into ~/Downloads and reports
+    // the exact path. Browser download managers are the least reliable link
+    // in this chain — a file on disk with a printed path cannot be argued
+    // with. Falls back to a browser blob download on remote deployments.
+    const saved = await fetch('/api/export?' + new URLSearchParams({ format: fmt, save: '1', ...qs }))
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null)
+    if (saved?.ok && saved.path) {
+      toast(`Saved: ${saved.path} — ${(saved.bytes / 1024).toFixed(1)} KB`, 'ok', 9000)
+      return
+    }
     const res = await fetch('/api/export?' + new URLSearchParams({ format: fmt, ...qs }))
     if (!res.ok) {
       const j = await res.json().catch(() => null)
       throw new Error(j?.error?.message ?? `Export failed (${res.status})`)
     }
     const blob = await res.blob()
-    const cd = res.headers.get('content-disposition') ?? ''
-    const fname = /filename="([^"]+)"/.exec(cd)?.[1] ?? `chia-export.${fmt}`
+    const fname = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? `chia-export.${fmt}`
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = fname
-    document.body.append(a)
-    a.click()
-    a.remove()
+    document.body.append(a); a.click(); a.remove()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
-    toast(`Downloaded ${fname} — ${(blob.size / 1024).toFixed(1)} KB. Check your browser's Downloads folder.`, 'ok', 7000)
+    toast(`Downloaded ${fname} — ${(blob.size / 1024).toFixed(1)} KB (browser download)`, 'ok', 7000)
   } catch (err) {
     toast(String(err.message ?? err), 'err', 8000)
   }
@@ -2150,9 +2184,58 @@ async function execStoryStrip() {
 
 /* ======================= GANTT ======================= *//* ======================= GANTT ======================= */
 const DAYMS = 86400000
+
+/** The Gantt's data-filter bar: Epics, FEATs, Labels, Owner — at the bottom,
+ *  persisted with the rest of the filters, and ALWAYS rendered, including on
+ *  an empty result. */
+function buildGanttFilterBar(d, shownCount) {
+  const fb = el('div', 'selbar')
+  const mkPick = (label, options, sel, keyOf, labelOf) => {
+    const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
+    b.setAttribute('aria-pressed', String(sel.size > 0))
+    b.onclick = (e) => popover(e.currentTarget, (p, close) => {
+      p.append(el('div', 'hd', label))
+      for (const o of options) {
+        const k = keyOf(o)
+        const btn = el('button')
+        btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
+        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt') }
+        p.append(btn)
+      }
+      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { sel.clear(); close(); go('gantt') }; p.append(c) }
+    })
+    return b
+  }
+  if (S.ganttScope === 'global') {
+    const o = epicFilterButton()
+    const b = el('button', 'tb', o.label)
+    b.setAttribute('aria-pressed', String(o.pressed))
+    b.onclick = o.onClick
+    fb.append(b)
+  }
+  fb.append(mkPick('FEATs', d.feats ?? [], S.featSel, (f) => f.id,
+    (f) => `${(S.boot.sheets.find((x) => x.id === f.sheet_id)?.short_code ?? '')}  ${f.summary.slice(0, 30)}`))
+  fb.append(mkPick('Labels', S.boot.labels, S.filters.labels, (l) => l.name, (l) => l.name))
+  fb.append(mkPick('Owner', S.boot.people, S.filters.owners, (p2) => p2.username, (p2) => p2.display_name))
+  const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + (S.ganttScope === 'global' ? S.epicSel.size : 0)
+  const cnt = el('span', null, `${shownCount} bars shown${active ? ' · filtered · saved' : ''}`)
+  if (active) cnt.title = 'These filters persist across tabs and reloads'
+  fb.append(cnt)
+  if (active) {
+    const c = el('button', 'tb', 'clear all')
+    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); if (S.ganttScope === 'global') S.epicSel.clear(); go('gantt') }
+    fb.append(c)
+  }
+  return fb
+}
+
 async function viewGantt() {
   const qs = new URLSearchParams({ scope: S.ganttScope })
   if (S.ganttScope === 'sheet') { qs.set('sheetId', S.sheetId); qs.set('pull', 'all') } else qs.set('pull', 'feat')
+  if (S.epicSel.size && S.ganttScope === 'global') qs.set('sheetIds', [...S.epicSel].join(','))
+  if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
+  if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
+  if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.ganttKanbanOnly) {
     qs.set('committedOnly', '1')
     if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
@@ -2204,7 +2287,15 @@ async function viewGantt() {
 
   const bars = d.bars
   const dated = bars.filter((b) => b.start && b.end)
-  if (!dated.length) { $('#view').innerHTML = '<div class="empty">Nothing scheduled yet.</div>'; return }
+  if (!dated.length) {
+    const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
+    $('#view').innerHTML = ''
+    $('#view').append(el('div', 'empty', active
+      ? 'No bars match the current filters — clear or loosen them below.'
+      : 'Nothing scheduled yet.'))
+    $('#view').append(buildGanttFilterBar(d, 0))
+    return
+  }
   const min = new Date(Math.min(...dated.map((b) => +new Date(b.start))) - 3 * DAYMS)
   const max = new Date(Math.max(...dated.map((b) => +new Date(b.end))) + 6 * DAYMS)
   const days = Math.ceil((+max - +min) / DAYMS)
@@ -2359,6 +2450,12 @@ async function viewGantt() {
   right.onscroll = () => { left.scrollTop = right.scrollTop }
   left.style.cssText = 'height:100%;overflow-y:hidden'
   $('#view').innerHTML = ''; $('#view').append(host)
+
+  // (filter bar is built by buildGanttFilterBar below, so the zero-result
+  //  state still shows it — a filter you cannot see is a filter you cannot
+  //  clear, which reads as "my chart is broken")
+  const fb = buildGanttFilterBar(d, bars.length)
+  $('#view').append(fb)
 
   const lg = el('div', 'selbar'); const legend = el('div', 'legend')
   const sw = (color, text) => { const s = el('span'); const i = el('i'); i.style.background = color; s.append(i, document.createTextNode(text)); return s }

@@ -30,6 +30,7 @@ const S = {
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
   boardScope: 'workbook', admPanel: 'jira', admin: false, sheetFilter: '',
+  railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
 /* ---------- chips ---------- */
@@ -90,12 +91,15 @@ function hideHover() {
   $('#hovercard')?.remove()
 }
 
-/** Description + latest comment, without having to open the row. */
+/**
+ * Description + latest comment, without having to open the row.
+ * ALWAYS shows, with the same sections in the same order — a popup that
+ * appears on some rows and not others reads as broken, not as minimal.
+ */
 function showHover(anchor, r) {
   hideHover()
   const hasDesc = !!(r.description && r.description.trim())
   const hasComment = !!r.lastComment
-  if (!hasDesc && !hasComment) return
 
   const h = el('div', 'hovercard'); h.id = 'hovercard'
   const hd = el('div', 'hc-head')
@@ -103,13 +107,23 @@ function showHover(anchor, r) {
   hd.append(el('span', null, r.summary))
   h.append(hd)
 
+  // One line of facts, so even an empty row's popup carries something useful.
+  const facts = el('div', 'hc-meta')
+  facts.append(el('span', null, STAGE_LABEL[r.stage] ?? r.stage ?? ''))
+  if (r.values?.owner?.displayName) facts.append(el('span', null, r.values.owner.displayName))
+  if (r.start) facts.append(el('span', null, `${r.start} → ${r.end}`))
+  if (r.overdue) { const w = el('span', 'late', `${r.overdueDays}d late`); facts.append(w) }
+  h.append(facts)
+
+  h.append(el('div', 'hc-label', 'Description'))
+  const d = el('div', 'hc-body' + (hasDesc ? '' : ' hc-empty'))
   if (hasDesc) {
-    h.append(el('div', 'hc-label', 'Description'))
-    const d = el('div', 'hc-body')
     const text = r.description.trim()
     d.textContent = text.length > 600 ? text.slice(0, 600) + '…' : text
-    h.append(d)
+  } else {
+    d.textContent = 'No description yet — add one from the row menu.'
   }
+  h.append(d)
   if (hasComment) {
     const lbl = el('div', 'hc-label')
     lbl.append(el('span', null, 'Latest comment'))
@@ -128,7 +142,11 @@ function showHover(anchor, r) {
     const b = el('div', 'hc-body'); b.textContent = r.lastComment.body
     h.append(b)
   }
-  if (!hasComment) h.append(el('div', 'hc-meta', 'No comments yet'))
+  if (!hasComment) {
+    h.append(el('div', 'hc-label', 'Latest comment'))
+    const n = el('div', 'hc-body hc-empty'); n.textContent = 'No comments yet.'
+    h.append(n)
+  }
 
   document.body.append(h)
   const a = anchor.getBoundingClientRect()
@@ -296,7 +314,22 @@ async function boot() {
   await go('sheet')
 }
 
+function applyRailCollapse() {
+  const rail = $('#rail')
+  rail.classList.toggle('collapsed', S.railCollapsed)
+  const t = $('#railtoggle')
+  t.textContent = S.railCollapsed ? '»' : '«'
+  t.title = (S.railCollapsed ? 'Expand' : 'Collapse') + ' the sidebar (⌘\\)'
+  localStorage.setItem('js.rail', S.railCollapsed ? '1' : '0')
+}
+
+function toggleRail() {
+  S.railCollapsed = !S.railCollapsed
+  applyRailCollapse()
+}
+
 function renderRail() {
+  applyRailCollapse()
   const box = $('#sheets'); box.innerHTML = ''
   const all = S.boot.sheets
   const q = (S.sheetFilter ?? '').trim().toLowerCase()
@@ -346,8 +379,8 @@ function renderRail() {
       meta.append(o)
     }
     if (s.updated) {
-      const u = el('span', 'chip upd', `💬${s.updated}`)
-      u.title = `${s.updated} of ${s.total} rows updated since the comment status was cleared`
+      const u = el('span', 'chip upd', `✓${s.updated}`)
+      u.title = `${s.updated} of ${s.total} rows updated since the standup clear`
       meta.append(u)
     }
     b.append(nm, meta)
@@ -570,14 +603,15 @@ function rowTr(r, rows, custom = []) {
   txt.title = 'Double-click to edit'; txt.style.cursor = 'text'
   txt.ondblclick = () => editSummary(r, txt)
   tree.append(txt)
-  // Standup status: green tick = commented since the status was last cleared.
+  // The tick IS the standup marker: Clear comment status removes every ✓;
+  // adding a comment brings it back on that row. Old comments stay a quiet 💬.
   const cb = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : r.comments ? '' : ' blank'),
-    `💬${r.comments || ''}`)
+    r.commentedSinceClear ? '✓' : `💬${r.comments || ''}`)
   cb.title = r.commentedSinceClear
-    ? `Updated — commented ${r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleString() : 'recently'}`
+    ? `✓ updated for standup — commented ${r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleString() : 'recently'}`
     : r.comments
-      ? `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the status was cleared`
-      : 'No comments'
+      ? `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last standup clear`
+      : 'No comments yet'
   cb.onclick = () => commentsModal(r)
   attachHover(cb, r)
   tree.append(cb)
@@ -1429,8 +1463,8 @@ function standupModal(sheet, rows, scopeLabel) {
       tr.append(el('td', null, `${r.issueKey ?? '—'} ${r.summary}`.slice(0, 44)))
       const st = el('td')
       st.append(r.commentedSinceClear
-        ? Object.assign(el('span', 'chip upd', '✓ updated'), {})
-        : el('span', 'chip blank', 'no update'))
+        ? el('span', 'chip upd', '✓ updated')
+        : el('span', 'chip blank', '—'))
       tr.append(st)
       tr.append(el('td', 'mono', r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleDateString() : '—'))
       tbl.querySelector('tbody').append(tr)
@@ -1629,12 +1663,12 @@ function cardFor(r) {
     lk.title = r.values.links.map((l) => `${l.type}: ${l.url}`).join('\n')
     row.append(lk)
   }
-  if (r.comments) {
+  if (r.comments || r.commentedSinceClear) {
     const b = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : ''),
-      `💬${r.comments}`)
+      r.commentedSinceClear ? '✓' : `💬${r.comments}`)
     b.title = r.commentedSinceClear
-      ? 'Has a comment since the last standup clear — click to read'
-      : `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last clear`
+      ? '✓ updated for standup — click to read the comment'
+      : `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last standup clear`
     b.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
     row.append(b)
   }
@@ -2424,8 +2458,10 @@ $('#addsheet').onclick = () => modal((m, close) => {
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     const f = $('#railhdr input')
-    if (f) { e.preventDefault(); f.focus(); f.select() }
+    if (f) { e.preventDefault(); if (S.railCollapsed) toggleRail(); f.focus(); f.select() }
   }
+  if ((e.metaKey || e.ctrlKey) && e.key === '\\') { e.preventDefault(); toggleRail() }
 })
+$('#railtoggle').onclick = toggleRail
 
 boot().catch((e) => { $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>` })

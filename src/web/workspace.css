@@ -59,7 +59,17 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 #body{display:flex;flex:1;min-height:0}
 #rail{width:236px;flex:none;border-right:1px solid var(--border);background:var(--bg-sub);
   display:flex;flex-direction:column;min-height:0}
-#rail.collapsed{width:48px}
+/* Collapsed: a 44px strip keeping the view icons, so navigation never vanishes. */
+#rail.collapsed{width:44px}
+#rail.collapsed .wb,#rail.collapsed .pk,#rail.collapsed .railsec,
+#rail.collapsed #railhdr,#rail.collapsed #sheets{display:none}
+#rail.collapsed header{justify-content:center;padding:11px 0}
+#rail.collapsed .navbtn{justify-content:center;padding:9px 0}
+#rail.collapsed .navbtn span:last-child{display:none}
+#railtoggle{margin-left:auto;flex:none;width:22px;height:22px;border:1px solid var(--border);
+  border-radius:6px;font-size:12px;line-height:1;color:var(--fg-mute);background:var(--bg)}
+#railtoggle:hover{background:var(--accent);color:var(--accent-fg);border-color:transparent}
+#rail{transition:width .15s ease}
 #rail header{padding:11px 13px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;gap:8px}
 #rail header .wb{font-weight:600;font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #rail header .pk{font:11px var(--mono);color:var(--fg-mute)}
@@ -291,6 +301,7 @@ tr.overdue td.mono{color:var(--blocked-fg)}
   color:var(--fg-mute);margin-bottom:3px;flex-wrap:wrap}
 .hovercard .hc-body{white-space:pre-wrap;color:var(--fg);line-height:1.5;
   max-height:170px;overflow:hidden;font-size:12px}
+.hovercard .hc-empty{color:var(--fg-faint);font-style:italic}
 
 /* ===== popovers ===== */
 .pop{position:fixed;z-index:50;background:var(--bg-raise);border:1px solid var(--border);

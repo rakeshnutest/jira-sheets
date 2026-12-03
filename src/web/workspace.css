@@ -225,6 +225,10 @@ td.dur{text-align:right;font:11px var(--mono)}
 .card{background:var(--bg-raise);border:1px solid var(--border);border-radius:8px;padding:8px 10px;
   cursor:grab;border-top:3px solid var(--border);box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .card:active{cursor:grabbing}
+.card .pin{opacity:0;font-size:11px;transition:opacity .12s}
+.card:hover .pin{opacity:.6}
+.card .pin.on,.card:hover .pin.on{opacity:1}
+.card.pinned{border-color:var(--accent)}
 .card:hover{border-color:var(--accent)}
 .card.blk{border-left:3px solid var(--blocked-br)}
 .card.blk.is-late{border-left-width:3px}

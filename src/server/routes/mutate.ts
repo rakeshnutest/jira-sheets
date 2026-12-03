@@ -230,6 +230,15 @@ export function registerMutate(app: FastifyInstance) {
     return { ok: true, deletedChildren: kids }
   })
 
+  app.post<{ Params: { id: string }; Body: { pinned: boolean } }>('/api/rows/:id/pin', async (req, reply) => {
+    const id = Number(req.params.id)
+    if (!get('SELECT 1 FROM row WHERE id=?', id)) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
+    }
+    run('UPDATE row SET pinned=?, updated_at=? WHERE id=?', req.body?.pinned ? 1 : 0, now(), id)
+    return { ok: true, pinned: !!req.body?.pinned }
+  })
+
   app.post<{ Params: { id: string }; Body: { blocked: boolean } }>('/api/rows/:id/blocked', async (req, reply) => {
     const id = Number(req.params.id)
     if (!get('SELECT 1 FROM row WHERE id=?', id)) {

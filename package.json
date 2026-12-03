@@ -1,9 +1,9 @@
 {
-  "name": "jirasheets",
+  "name": "gantry",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Spreadsheet + Kanban + Gantt over Jira Data Center",
+  "description": "Gantry \u2014 spreadsheet, Kanban and Gantt over Jira Data Center",
   "engines": {
     "node": ">=22.5.0"
   },

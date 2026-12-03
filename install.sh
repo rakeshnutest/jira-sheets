@@ -7,7 +7,7 @@
 # rebuild, restart) and leaves secrets and data alone.
 set -Eeuo pipefail
 
-APP_NAME="JiraSheets"
+APP_NAME="Gantry"
 MIN_NODE_MAJOR=22
 MIN_NODE_MINOR=5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +32,7 @@ TLS_CERT=""; TLS_KEY=""
 
 usage() {
   cat <<EOF
-$APP_NAME installer
+$APP_NAME installer  (service/internal name stays "jirasheets" for upgrade compatibility)
 
   ./install.sh [--port N] [options]
 

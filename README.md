@@ -1,4 +1,6 @@
-# JiraSheets
+# Gantry
+
+*formerly JiraSheets — the service name, cookies and data directory keep the old id so existing installs upgrade in place*
 
 A spreadsheet, Kanban board and Gantt chart over **Jira Data Center**.
 `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with Smartsheet-style

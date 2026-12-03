@@ -12,7 +12,7 @@ type RowRec = {
   schedule_mode: string; computed_start: string | null; computed_end: string | null
   total_slack: number | null; on_critical_path: number; schedule_error: string | null
   committed: number | null; spawn_template_id: string | null; bar_color: string | null
-  sync_state: string
+  sync_state: string; pinned: number
 }
 
 const STAGES = ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] as const
@@ -132,6 +132,7 @@ function hydrate(r: RowRec) {
     start: r.computed_start, end: r.computed_end,
     slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
     committed: r.committed, spawnTemplate: r.spawn_template_id, barColor: r.bar_color,
+    pinned: !!r.pinned,
     ...(() => {
       // Past its end date and not finished. Unfinished is the operative part —
       // a completed task with an old end date is simply done.
@@ -529,7 +530,9 @@ export function registerData(app: FastifyInstance) {
         columns: STAGES.map((s) => ({
           id: s,
           label: s.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()),
-          rows: visible.filter((r) => r.stage === s),
+          // pinned cards surface; within each group the sheet order holds
+          rows: visible.filter((r) => r.stage === s)
+            .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
         })),
         committedOnly: true,
         scope: ids.length ? 'selection' : 'workbook',

@@ -1164,6 +1164,10 @@ function rowMenu(anchor, r, rows) {
     add('Update comments', () => commentsModal(r))
     add('Update status', () => stageMenu(anchor, r))
     add('Add predecessor', () => predEditor(anchor, r))
+    add(r.pinned ? '📌 Unpin from column top' : '📌 Pin to top of its Kanban column', async () => {
+      await guard(() => api(`/api/rows/${r.id}/pin`, { method: 'POST', body: { pinned: !r.pinned } }), null)
+      await refresh()
+    })
     p.append(el('div', 'sep'))
     for (const childLevel of (S.boot.allowedChildren?.[r.level] ?? [])) {
       add(`+ Add ${childLevel.toUpperCase()}`, () => addRow(childLevel, r.id))
@@ -1729,14 +1733,23 @@ async function viewCommit() {
 }
 
 function cardFor(r) {
-  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.committed !== 1 ? ' ghost' : ''))
+  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.pinned ? ' pinned' : '') + (r.committed !== 1 ? ' ghost' : ''))
   c.style.borderTopColor = featColorVar(r)
   c.draggable = true
   c.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(r.id))
   const t = el('div', 't')
   const mn = el('button', 'rowmenu', '⋮'); mn.style.float = 'right'
   mn.onclick = (e) => { e.stopPropagation(); rowMenu(e.currentTarget, r, S.rows) }
-  t.append(mn)
+  const pin = el('button', 'rowmenu pin' + (r.pinned ? ' on' : ''), '📌')
+  pin.style.float = 'right'
+  pin.title = r.pinned ? 'Unpin — drops back into column order' : 'Pin to the top of this column'
+  pin.onclick = async (e) => {
+    e.stopPropagation()
+    await guard(() => api(`/api/rows/${r.id}/pin`, { method: 'POST', body: { pinned: !r.pinned } }), null)
+    toast(r.pinned ? 'Unpinned' : 'Pinned to the top of its column')
+    go(S.view)
+  }
+  t.append(mn, pin)
   // Which FEAT this belongs to — on a board the hierarchy is otherwise invisible.
   if (r.feat) {
     const bc = el('div')

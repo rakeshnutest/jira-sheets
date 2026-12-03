@@ -1,0 +1,9 @@
+node_modules/
+data/
+.env
+*.log
+.DS_Store
+
+# screenshots and scratch output
+*.png
+.playwright-mcp/

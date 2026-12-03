@@ -1,0 +1,26 @@
+{
+  "name": "jirasheets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Spreadsheet + Kanban + Gantt over Jira Data Center",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "node --no-warnings=ExperimentalWarning --experimental-strip-types --watch src/server/index.ts",
+    "start": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/index.ts",
+    "migrate": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/db/migrate.ts",
+    "jira:doctor": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/cli/doctor.ts",
+    "backup": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/cli/backup.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "fastify": "^5.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.5",
+    "typescript": "^5.7.3"
+  }
+}

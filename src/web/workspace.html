@@ -1,0 +1,27 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JiraSheets</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/workspace.css?v=__ASSETV__">
+<div id="shell">
+  <div id="demobar" hidden></div>
+  <div id="body">
+    <nav id="rail" aria-label="Sheets and views">
+      <header>
+        <div class="wb" id="wbname">…</div>
+        <div class="pk" id="wbkey"></div>
+      </header>
+      <div class="railsec">Epics <button class="add" id="addsheet" title="New epic">+</button></div>
+      <div id="railhdr" hidden></div>
+      <div id="sheets" role="tablist"></div>
+      <footer id="navfoot"></footer>
+    </nav>
+    <main id="main">
+      <div id="topbar"></div>
+      <div id="epic" hidden></div>
+      <div id="subbar" hidden></div>
+      <div id="view"><div class="empty">Loading…</div></div>
+    </main>
+  </div>
+</div>
+<script type="module" src="/workspace.js?v=__ASSETV__"></script>

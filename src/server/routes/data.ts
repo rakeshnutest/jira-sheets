@@ -1,0 +1,514 @@
+/** Read + mutate APIs for the sheet, commit board, Kanban and Gantt (SPEC §11). */
+import type { FastifyInstance } from 'fastify'
+import { all, get, run, tx, now } from '../db/index.ts'
+import { recompute, previewShift } from '../schedule.ts'
+import { isDemo } from './demo.ts'
+
+type RowRec = {
+  id: number; sheet_id: number; level: string; parent_row_id: number | null
+  position: number; serial: number | null; summary: string; description: string | null
+  issue_key: string | null; stage: string | null; status_name: string | null
+  blocked: number; duration: number | null; duration_unit: string
+  schedule_mode: string; computed_start: string | null; computed_end: string | null
+  total_slack: number | null; on_critical_path: number; schedule_error: string | null
+  committed: number | null; spawn_template_id: string | null; bar_color: string | null
+  sync_state: string
+}
+
+const STAGES = ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] as const
+type Stage = (typeof STAGES)[number]
+
+function dirtyCount(rowId: number): number {
+  return get<{ n: number }>('SELECT COUNT(*) n FROM cell WHERE row_id=? AND dirty=1', rowId)?.n ?? 0
+}
+
+/** The FEAT a row belongs to — shown as a breadcrumb on board cards. */
+function featOfRow(r: RowRec): { id: number; key: string | null; name: string; color: string | null } | null {
+  let cur: RowRec | undefined = r
+  let guard = 0
+  while (cur && guard++ < 10) {
+    if (cur.level === 'feat') {
+      return { id: cur.id, key: cur.issue_key, name: cur.summary, color: cur.bar_color }
+    }
+    if (!cur.parent_row_id) return null
+    cur = get<RowRec>('SELECT * FROM row WHERE id=?', cur.parent_row_id)
+  }
+  return null
+}
+
+function hydrate(r: RowRec) {
+  const cells = all<{ key: string; kind: string; value: string | null; dirty: number }>(
+    `SELECT f.key, f.kind, c.value, c.dirty FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=?`,
+    r.id,
+  )
+  const values: Record<string, unknown> = {}
+  const dirtyFields: string[] = []
+  for (const c of cells) {
+    values[c.key] = c.value ? JSON.parse(c.value) : null
+    if (c.dirty) dirtyFields.push(c.key)
+  }
+  const rawPreds = all<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
+    'SELECT id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency WHERE succ_row_id=?', r.id,
+  ).map((d) => {
+    const p = get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null }>(
+      'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end FROM row WHERE id=?', d.pred_row_id,
+    )
+    const code = get<{ short_code: string | null }>('SELECT short_code FROM sheet WHERE id=?', p?.sheet_id ?? 0)?.short_code
+    // Which date this predecessor alone would impose. The engine takes the MAX
+    // across all of them, so the one matching that max is the binding
+    // constraint — the answer to "why does this start here?".
+    const implied =
+      d.dep_type === 'SS' ? p?.computed_start ?? null
+      : d.dep_type === 'FF' ? p?.computed_end ?? null
+      : p?.computed_end ?? null
+    return {
+      id: d.id, rowId: d.pred_row_id, type: d.dep_type, lag: d.lag, crossSheet: !!d.cross_sheet,
+      serial: p?.serial ?? null, issueKey: p?.issue_key ?? null, summary: p?.summary ?? '',
+      predStart: p?.computed_start ?? null, predEnd: p?.computed_end ?? null,
+      implied,
+      // §5.7: local serial, or SHEETCODE!serial when the target is in another sheet
+      token: d.cross_sheet ? `${code ?? '?'}!${p?.serial ?? '?'}` : String(p?.serial ?? '?'),
+      driving: false,
+    }
+  })
+  // Tag the latest-implying predecessor(s). Ties are all marked: with equal
+  // constraints there genuinely is no single driver.
+  const latest = rawPreds.reduce<string | null>(
+    (acc, p) => (p.implied && (!acc || p.implied > acc) ? p.implied : acc), null,
+  )
+  if (latest) for (const p of rawPreds) if (p.implied === latest) p.driving = true
+  const preds = rawPreds
+  return {
+    id: r.id, sheetId: r.sheet_id, level: r.level, parentId: r.parent_row_id,
+    serial: r.serial, summary: r.summary, description: r.description,
+    issueKey: r.issue_key, stage: r.stage, blocked: !!r.blocked,
+    duration: r.duration, durationUnit: r.duration_unit, scheduleMode: r.schedule_mode,
+    start: r.computed_start, end: r.computed_end,
+    slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
+    committed: r.committed, spawnTemplate: r.spawn_template_id, barColor: r.bar_color,
+    syncState: r.sync_state, dirty: dirtyCount(r.id), dirtyFields,
+    feat: r.level === 'feat' ? null : featOfRow(r),
+    labels: all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', r.id).map((x) => x.name),
+    comments: get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', r.id)?.n ?? 0,
+    spawned: all<{ created_issue_key: string | null; template_id: string }>(
+      "SELECT created_issue_key, template_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
+    ),
+    predecessors: preds,
+    values,
+  }
+}
+
+const sheetRows = (sheetId: number) =>
+  all<RowRec>('SELECT * FROM row WHERE sheet_id=? AND deleted_at IS NULL ORDER BY position', sheetId).map(hydrate)
+
+export function registerData(app: FastifyInstance) {
+  /** Everything the shell needs in one call. */
+  app.get('/api/app/bootstrap', async () => {
+    const wb = get<{ id: number; name: string; jira_project_key: string; pipeline: string; commit_config: string }>(
+      'SELECT id,name,jira_project_key,pipeline,commit_config FROM workbook ORDER BY position, id LIMIT 1',
+    )
+    if (!wb) return { demo: isDemo(), workbook: null }
+    const sheets = all<{ id: number; name: string; short_code: string | null; epic_issue_key: string | null; color: string | null; position: number }>(
+      'SELECT id,name,short_code,epic_issue_key,color,position FROM sheet WHERE workbook_id=? AND archived_at IS NULL ORDER BY position',
+      wb.id,
+    ).map((s) => {
+      // COALESCE because SUM() over zero rows is NULL, which rendered as "null/0".
+      const tally = get<{ total: number; done: number; dirty: number; committed: number }>(
+        `SELECT COUNT(*) total,
+                COALESCE(SUM(CASE WHEN stage IN ('done','testing_done','automation_done') THEN 1 ELSE 0 END), 0) done,
+                0 dirty,
+                COALESCE(SUM(CASE WHEN committed=1 THEN 1 ELSE 0 END), 0) committed
+           FROM row WHERE sheet_id=? AND deleted_at IS NULL AND level NOT IN ('feat','epic')`, s.id,
+      )
+      const dirty = get<{ n: number }>(
+        'SELECT COUNT(*) n FROM cell c JOIN row r ON r.id=c.row_id WHERE r.sheet_id=? AND c.dirty=1', s.id,
+      )?.n ?? 0
+      const epic = get<{ stage: string | null }>(
+        "SELECT stage FROM row WHERE sheet_id=? AND level='epic' LIMIT 1", s.id,
+      )
+      return { ...s, ...tally, dirty, stage: epic?.stage ?? null }
+    })
+    return {
+      demo: isDemo(),
+      workbook: { id: wb.id, name: wb.name, projectKey: wb.jira_project_key, pipeline: JSON.parse(wb.pipeline) },
+      sheets,
+      stages: STAGES,
+      // The UI builds its "+ Add …" menus from this, so the rules live in one place.
+      allowedChildren: { epic: ['feat'], feat: ['task', 'subtask'], task: ['subtask'], subtask: [] },
+      people: all('SELECT username, display_name, color_idx FROM app_user ORDER BY color_idx'),
+      kpis: all('SELECT id, key, label, color FROM kpi_option WHERE active=1 ORDER BY position'),
+      labels: all('SELECT id, name, color, is_system FROM label_catalog WHERE active=1 ORDER BY position'),
+      fields: all('SELECT key,label,kind,levels,width,hidden,position FROM field_def WHERE workbook_id=? ORDER BY position', wb.id),
+    }
+  })
+
+  app.get<{ Params: { id: string } }>('/api/sheets/:id/rows', async (req) => ({
+    rows: sheetRows(Number(req.params.id)),
+  }))
+
+  /** Tri-state commit: true | false | null (blank) — §7.5. */
+  app.post<{ Params: { id: string }; Body: { committed: boolean | null; reason?: string } }>(
+    '/api/rows/:id/commit',
+    async (req, reply) => {
+      const id = Number(req.params.id)
+      const r = get<{ id: number; stage: string | null }>('SELECT id,stage FROM row WHERE id=?', id)
+      if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
+      const v = req.body?.committed
+      const stored = v === true ? 1 : v === false ? 0 : null
+      const op = v === true ? 'commit' : v === false ? 'defer' : 'clear'
+      tx(() => {
+        run(
+          'UPDATE row SET committed=?, committed_at=?, updated_at=? WHERE id=?',
+          stored, stored === 1 ? now() : null, now(), id,
+        )
+        run(
+          'INSERT INTO commit_log (row_id,op,stage_at,reason,at) VALUES (?,?,?,?,?)',
+          id, op, r.stage, req.body?.reason ?? null, now(),
+        )
+        // mode 'label' → the committed label mirrors the flag (§7.5)
+        if (stored === 1) run('INSERT INTO row_label (row_id,name) VALUES (?,?) ON CONFLICT DO NOTHING', id, 'committed')
+        else run("DELETE FROM row_label WHERE row_id=? AND name='committed'", id)
+      })
+      return { ok: true, committed: stored, op }
+    },
+  )
+
+  /** Stage change. Gate-checked for `done` (§7.4); spawn preview returned (§7.6). */
+  app.post<{ Params: { id: string }; Body: { stage: Stage; override?: boolean } }>(
+    '/api/rows/:id/stage',
+    async (req, reply) => {
+      const id = Number(req.params.id)
+      const stage = req.body?.stage
+      if (!STAGES.includes(stage)) {
+        return reply.code(400).send({ error: { code: 'bad_stage', message: `stage must be one of ${STAGES.join(', ')}` } })
+      }
+      const r = get<RowRec>('SELECT * FROM row WHERE id=? AND deleted_at IS NULL', id)
+      if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
+
+      if (stage === 'done' && !req.body?.override) {
+        const gate = closeGate(id)
+        if (!gate.pass) {
+          return reply.code(409).send({
+            error: { code: 'close_gate', message: 'Close gate not satisfied', rules: gate.rules },
+          })
+        }
+      }
+
+      const cat = stage === 'to_start' ? 'new'
+        : ['done', 'testing_done', 'automation_done'].includes(stage) ? 'done' : 'indeterminate'
+      run(
+        'UPDATE row SET stage=?, status_name=?, status_category=?, updated_at=? WHERE id=?',
+        stage, stage.replace(/_/g, ' '), cat, now(), id,
+      )
+
+      let spawn: { templates: Array<{ id: string; summary: string; owner: string | null }> } | null = null
+      if (stage === 'done' && r.level !== 'feat') {
+        const already = all<{ template_id: string }>(
+          "SELECT template_id FROM spawn_record WHERE source_row_id=? AND status IN ('done','inflight')", id,
+        ).map((x) => x.template_id)
+        const pending = (['testing', 'automation'] as const).filter((t) => !already.includes(t))
+        if (pending.length && !r.spawn_template_id) {
+          const reviewer = get<{ value: string | null }>(
+            `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='reviewer'`, id,
+          )
+          const owner = reviewer?.value ? (JSON.parse(reviewer.value) as { displayName?: string }).displayName ?? null : null
+          spawn = {
+            templates: pending.map((t) => ({
+              id: t,
+              summary: `[${t === 'testing' ? 'Testing' : 'Automation'}] ${r.summary}`,
+              owner,
+            })),
+          }
+        }
+      }
+      return { ok: true, stage, spawn }
+    },
+  )
+
+  /** §7.4 close gate: at least one Gerrit or design link. */
+  function closeGate(rowId: number) {
+    const links = get<{ value: string | null }>(
+      `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='links'`, rowId,
+    )
+    const parsed = links?.value ? (JSON.parse(links.value) as Array<{ type: string }>) : []
+    const hasGerrit = parsed.some((l) => l.type === 'gerrit')
+    const hasDesign = parsed.some((l) => l.type === 'design')
+    const rules = [
+      { id: 'code', label: 'Gerrit change', ok: hasGerrit },
+      { id: 'design', label: 'Design doc', ok: hasDesign },
+    ]
+    // require_any — one of them is enough
+    return { pass: rules.some((r) => r.ok), rules }
+  }
+
+  app.get<{ Params: { id: string } }>('/api/rows/:id/close-gate', async (req) => closeGate(Number(req.params.id)))
+
+  /** Scheduling edit: duration / dates / mode. Returns the blast radius (§7.8). */
+  app.patch<{ Params: { id: string }; Body: { duration?: number; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
+    '/api/rows/:id/schedule',
+    async (req, reply) => {
+      const id = Number(req.params.id)
+      const r = get<RowRec>('SELECT * FROM row WHERE id=?', id)
+      if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
+      const wb = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)!
+
+      if (req.body?.preview && req.body.start && req.body.end) {
+        return previewShift(wb.workbook_id, id, req.body.start, req.body.end)
+      }
+      tx(() => {
+        if (req.body?.duration !== undefined) run('UPDATE row SET duration=? WHERE id=?', req.body.duration, id)
+        if (req.body?.mode) run('UPDATE row SET schedule_mode=? WHERE id=?', req.body.mode, id)
+        if (req.body?.start) {
+          run(
+            "UPDATE row SET computed_start=?, constraint_kind='snet', constraint_date=? WHERE id=?",
+            req.body.start, req.body.start, id,
+          )
+        }
+      })
+      const res = recompute(wb.workbook_id)
+      return { ok: true, scheduled: res.updated, cycles: res.cycles, errors: res.errors }
+    },
+  )
+
+  app.post<{ Params: { id: string }; Body: { summary?: string; description?: string } }>(
+    '/api/rows/:id/text',
+    async (req, reply) => {
+      const id = Number(req.params.id)
+      if (!get('SELECT 1 FROM row WHERE id=?', id)) {
+        return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
+      }
+      if (req.body?.summary !== undefined) {
+        const s = req.body.summary.trim()
+        if (!s) {
+          return reply.code(400).send({
+            error: { code: 'empty_summary', message: 'Jira rejects an empty summary, so it cannot be cleared.' },
+          })
+        }
+        run('UPDATE row SET summary=?, updated_at=? WHERE id=?', s, now(), id)
+      }
+      if (req.body?.description !== undefined) {
+        run('UPDATE row SET description=?, updated_at=? WHERE id=?', req.body.description, now(), id)
+      }
+      return { ok: true }
+    },
+  )
+
+  /** Commit board — three columns (§8.3). */
+  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string } }>(
+    '/api/commit-board',
+    async (req) => {
+      const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+      if (!wb) return { columns: [] }
+      const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
+      const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
+      const wantKpis = (req.query.kpis ?? '').split(',').filter(Boolean)
+
+      const rows = all<RowRec>(
+        `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
+          WHERE s.workbook_id=? AND r.deleted_at IS NULL AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
+        wb.id,
+      ).map(hydrate)
+
+      const match = (r: ReturnType<typeof hydrate>) => {
+        if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
+        if (wantOwners.length) {
+          const o = (r.values['owner'] as { name?: string } | null)?.name
+          if (!o || !wantOwners.includes(o)) return false
+        }
+        if (wantKpis.length) {
+          const k = (r.values['kpi_alignment'] as Array<{ id: string }> | null) ?? []
+          if (!k.some((x) => wantKpis.includes(x.id))) return false
+        }
+        return true
+      }
+      const visible = rows.filter(match)
+      const bucket = (c: number | null) => (c === 1 ? 'committed' : c === 0 ? 'deferred' : 'undecided')
+      const sheetName = (id: number) =>
+        get<{ name: string; epic_issue_key: string | null }>('SELECT name, epic_issue_key FROM sheet WHERE id=?', id)!
+
+      const columns = (['undecided', 'deferred', 'committed'] as const).map((id) => ({
+        id,
+        label: id === 'undecided' ? 'Undecided' : id === 'deferred' ? 'Deferred' : 'Committed',
+        count: visible.filter((r) => bucket(r.committed) === id).length,
+        groups: [...new Set(visible.filter((r) => bucket(r.committed) === id).map((r) => r.sheetId))].map((sid) => ({
+          sheetId: sid,
+          name: sheetName(sid).name,
+          epicKey: sheetName(sid).epic_issue_key,
+          rows: visible.filter((r) => bucket(r.committed) === id && r.sheetId === sid),
+        })),
+      }))
+      return {
+        columns,
+        total: rows.length,
+        shown: visible.length,
+        capacity: (() => {
+          const committed = visible.filter((r) => r.committed === 1)
+          const byOwner = new Map<string, number>()
+          for (const r of committed) {
+            const o = (r.values['owner'] as { displayName?: string } | null)?.displayName ?? 'unassigned'
+            byOwner.set(o, (byOwner.get(o) ?? 0) + 1)
+          }
+          return { committed: committed.length, byOwner: [...byOwner.entries()].map(([name, n]) => ({ name, n })) }
+        })(),
+      }
+    },
+  )
+
+  /** Kanban — committed only (§8.4). */
+  app.get<{ Querystring: { labels?: string; owners?: string; showAll?: string; sheetId?: string } }>(
+    '/api/board',
+    async (req) => {
+      const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+      if (!wb) return { columns: [] }
+      const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
+      const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
+      const showAll = req.query.showAll === '1'
+      // Scope to one epic, or across the whole workbook.
+      const sheetId = Number(req.query.sheetId ?? 0) || null
+
+      const rows = all<RowRec>(
+        sheetId
+          ? `SELECT r.* FROM row r WHERE r.sheet_id=? AND r.deleted_at IS NULL
+               AND r.level NOT IN ('feat','epic') ORDER BY r.position`
+          : `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
+              WHERE s.workbook_id=? AND r.deleted_at IS NULL
+                AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
+        sheetId ?? wb.id,
+      ).map(hydrate)
+
+      const visible = rows.filter((r) => {
+        if (!showAll && r.committed !== 1) return false   // the locked default filter
+        if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
+        if (wantOwners.length) {
+          const o = (r.values['owner'] as { name?: string } | null)?.name
+          if (!o || !wantOwners.includes(o)) return false
+        }
+        return true
+      })
+      return {
+        columns: STAGES.map((s) => ({
+          id: s,
+          label: s.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()),
+          rows: visible.filter((r) => r.stage === s),
+        })),
+        committedOnly: !showAll,
+        scope: sheetId ? 'sheet' : 'workbook',
+        sheetId,
+        shown: visible.length,
+        total: rows.length,
+        notCommitted: rows.filter((r) => r.committed !== 1).length,
+      }
+    },
+  )
+
+  /** Gantt (§8.5). scope=sheet|global; FEAT-activity rollup for global. */
+  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string } }>(
+    '/api/gantt',
+    async (req) => {
+      const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+      if (!wb) return { bars: [], deps: [] }
+      const scope = req.query.scope === 'global' ? 'global' : 'sheet'
+      const pull = req.query.pull ?? (scope === 'global' ? 'feat' : 'all')
+
+      let rows = all<RowRec>(
+        scope === 'global'
+          ? `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
+               WHERE s.workbook_id=? AND r.deleted_at IS NULL ORDER BY s.position, r.position`
+          : `SELECT r.* FROM row r WHERE r.sheet_id=? AND r.deleted_at IS NULL ORDER BY r.position`,
+        scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
+      ).map(hydrate)
+
+      // FEAT ancestor of any row — needed to lift dependencies when rolling up
+      const parentOf = new Map(rows.map((r) => [r.id, r.parentId]))
+      const levelOf = new Map(rows.map((r) => [r.id, r.level]))
+      const featOf = (id: number): number | null => {
+        let cur: number | null = id
+        let guard = 0
+        while (cur && guard++ < 10) {
+          if (levelOf.get(cur) === 'feat') return cur
+          cur = parentOf.get(cur) ?? null
+        }
+        return null
+      }
+      const featAncestor = new Map<number, number | null>(rows.map((r) => [r.id, featOf(r.id)]))
+
+      if (pull === 'feat') rows = rows.filter((r) => r.level === 'feat')
+
+      const ids = new Set(rows.map((r) => r.id))
+      const raw = all<{ id: number; succ_row_id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
+        'SELECT id, succ_row_id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency',
+      )
+
+      let deps: Array<{ id: number; from: number; to: number; type: string; lag: number; crossSheet: boolean; inView: boolean; lifted?: boolean }>
+      if (pull === 'feat') {
+        // Roll dependencies up to their FEAT ancestors, so a TASK→TASK link across
+        // two epics still draws as the FEAT→FEAT line it effectively is. Without
+        // this, the global FEAT view — the one surface where a cross-epic
+        // dependency should be visible — would show no edges at all (§8.5).
+        const seen = new Set<string>()
+        deps = []
+        for (const d of raw) {
+          const from = featAncestor.get(d.pred_row_id) ?? null
+          const to = featAncestor.get(d.succ_row_id) ?? null
+          if (!from || !to || from === to) continue       // intra-FEAT links vanish, correctly
+          if (!ids.has(to)) continue
+          const key = `${from}->${to}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          const sameSheet =
+            get<{ sheet_id: number }>('SELECT sheet_id FROM row WHERE id=?', from)?.sheet_id ===
+            get<{ sheet_id: number }>('SELECT sheet_id FROM row WHERE id=?', to)?.sheet_id
+          const lifted = d.pred_row_id !== from || d.succ_row_id !== to
+          deps.push({
+            id: d.id, from, to, type: d.dep_type, lag: d.lag,
+            crossSheet: !sameSheet, inView: ids.has(from), lifted,
+          })
+        }
+      } else {
+        // in-view edges draw fully; out-of-view ones become inbound stubs (§8.5)
+        deps = raw
+          .filter((d) => ids.has(d.succ_row_id))
+          .map((d) => ({
+            id: d.id, from: d.pred_row_id, to: d.succ_row_id, type: d.dep_type,
+            lag: d.lag, crossSheet: !!d.cross_sheet, inView: ids.has(d.pred_row_id),
+          }))
+      }
+
+      return {
+        scope, pull,
+        sheets: all('SELECT id,name,short_code,epic_issue_key,color FROM sheet WHERE workbook_id=? ORDER BY position', wb.id),
+        bars: rows.map((r, i) => ({
+          ...r,
+          epicColor: get<{ color: string | null }>('SELECT color FROM sheet WHERE id=?', r.sheetId)?.color
+            ?? `epic-${(i % 6) + 1}`,
+        })),
+        deps,
+        holidays: all<{ date: string; label: string | null }>(
+          'SELECT date, label FROM calendar_exception WHERE working=0 ORDER BY date',
+        ),
+        criticalCount: rows.filter((r) => r.critical).length,
+        undated: rows.filter((r) => !r.start).length,
+      }
+    },
+  )
+
+  app.post('/api/schedule/recompute', async () => {
+    const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+    if (!wb) return { ok: false }
+    const res = recompute(wb.id)
+    return { ok: true, ...res }
+  })
+
+  /** Demo mode refuses pushes, so demo state can't look like it reached Jira. */
+  app.post('/api/push', async (_req, reply) => {
+    if (isDemo()) {
+      return reply.code(409).send({
+        error: {
+          code: 'demo_mode',
+          message: 'Demo mode: nothing is pushed to Jira. Connect a Jira instance in the admin dashboard to enable pushing.',
+        },
+      })
+    }
+    return reply.code(501).send({ error: { code: 'not_implemented', message: 'Push lands in M4 — see docs/SPEC.md §6.6' } })
+  })
+}

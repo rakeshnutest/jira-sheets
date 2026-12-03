@@ -21,7 +21,7 @@ const STAGE_LABEL = { to_start: 'To start', in_progress: 'In progress', done: 'D
 const STAGE_ICON = { to_start: '○', in_progress: '◐', done: '✔', testing_pending: '⧗', testing_done: '⧗✔', automation_done: '⚙✔' }
 const PRIORITIES = ['Highest', 'High', 'Medium', 'Low', 'Lowest']
 const PRI_ICON = { Highest: '⇑', High: '↑', Medium: '≡', Low: '↓', Lowest: '⇓' }
-const LINK_TYPES = [['gerrit', 'Gerrit change'], ['design', 'Design doc'], ['pr', 'Pull request'], ['test', 'Test report'], ['other', 'Other']]
+const LINK_TYPES = [['commit', 'GitHub commit'], ['pr', 'GitHub PR'], ['gerrit', 'Gerrit change'], ['design', 'Design doc'], ['test', 'Test report'], ['other', 'Other']]
 const DEP_TYPES = [['FS', 'Finish → Start'], ['SS', 'Start → Start'], ['FF', 'Finish → Finish'], ['SF', 'Start → Finish']]
 
 const S = {
@@ -977,8 +977,20 @@ function stageMenu(anchor, r) {
   })
 }
 async function setStage(r, stage) {
+  if (stage === 'done' && r.level !== 'epic') {
+    const links = r.values?.links ?? []
+    const hasCode = links.some((l) => ['commit', 'pr', 'gerrit'].includes(l.type))
+    if (!hasCode) {
+      const gate = await api(`/api/rows/${r.id}/close-gate`).catch(() => ({ pass: false, rules: [] }))
+      return doneDialog(r, gate)
+    }
+  }
+  return doStage(r, stage)
+}
+
+async function doStage(r, stage, override) {
   try {
-    const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage } })
+    const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage, override } })
     if (res.spawn?.templates?.length) await spawnFlow(r, res.spawn.templates)
     else toast(`${r.issueKey ?? r.summary} → ${STAGE_LABEL[stage]}`)
     await refresh()
@@ -993,7 +1005,9 @@ async function setStage(r, stage) {
       }
     }
   } catch (e) {
-    if (e.payload?.code === 'close_gate') return gateModal(r, e.payload.rules)
+    if (e.payload?.code === 'close_gate') {
+      return doneDialog(r, { pass: false, rules: e.payload.rules })
+    }
     toast(e.message, 'err')
   }
 }
@@ -1021,43 +1035,59 @@ async function cycleCommit(r, nextOverride) {
   await refresh()
 }
 
-/* ---------- close gate (§7.4) ---------- */
-function gateModal(r, rules) {
+/* ---------- marking Done (§7.4) ---------- */
+/**
+ * One dialog for every path to Done. Its job is to capture the GitHub link at
+ * the moment the work is declared finished — the only time it is reliably at
+ * hand. Rows that already carry a code link (a merged commit attached by the
+ * git parser, a PR, a Gerrit change) skip this entirely.
+ */
+function doneDialog(r, gate) {
   modal((m, close) => {
-    m.append(el('h3', null, 'Cannot close yet'))
-    m.append(el('div', 'step', `${rowName(r)} — Done requires evidence links.`))
-    const list = el('table', 'list')
-    list.innerHTML = '<thead><tr><th></th><th>Rule</th><th>State</th></tr></thead><tbody></tbody>'
-    for (const ru of rules) {
-      const tr = el('tr'); tr.append(el('td', null, ru.ok ? '✓' : '✗'), el('td', null, ru.label), el('td', null, ru.ok ? 'satisfied' : 'missing'))
-      list.querySelector('tbody').append(tr)
+    m.append(el('h3', null, 'Mark as Done'))
+    m.append(el('div', 'step', `${rowName(r)} — attach the GitHub link for this work.`))
+
+    const links = r.values?.links ?? []
+    if (links.length) {
+      const have = el('div', 'hc-meta')
+      have.append(el('span', null, 'Already attached:'))
+      for (const l of links) have.append(el('span', 'chip', `${l.type}`))
+      m.append(have)
     }
-    m.append(list)
-    m.append(el('label', null, 'Add a link to satisfy the gate'))
-    const sel = el('select'); for (const [v, l] of LINK_TYPES) { const o = el('option', null, l); o.value = v; sel.append(o) }
-    const url = el('input'); url.placeholder = 'https://gerrit.corp.example.com/c/4821'
-    const wrap = el('div', 'inline'); sel.style.flex = '0 0 150px'; url.style.flex = '1'
-    wrap.append(sel, url); m.append(wrap)
-    const note = el('div', 'note warn', 'Satisfy any one rule, or override — which in a connected deployment posts the reason to Jira as a comment.')
+
+    const sel = el('select')
+    for (const [v, label] of LINK_TYPES) { const o = el('option', null, label); o.value = v; sel.append(o) }
+    const url = el('input'); url.type = 'url'
+    url.placeholder = 'https://github.com/org/repo/commit/… or /pull/…'
+    const row = el('div', 'inline'); sel.style.flex = '0 0 160px'; url.style.flex = '1'
+    row.append(sel, url)
+    m.append(el('label', null, 'GitHub link'), row)
+
+    const note = el('div', 'note ' + (gate.pass ? 'ok' : 'warn'))
+    note.textContent = gate.pass
+      ? 'The close gate is already satisfied, so the link is optional here — but Done is when it is cheapest to attach.'
+      : 'The close gate needs code evidence (commit, PR, or Gerrit) or a design doc before Done.'
     m.append(note)
+
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
-    const addL = el('button', 'tb primary', 'Add link & close')
-    addL.onclick = async () => {
-      if (!/^https?:\/\/\S+$/.test(url.value.trim())) { note.className = 'note err'; note.textContent = 'Enter an http(s) URL.'; return }
+    const skip = el('button', 'tb', gate.pass ? 'Done without link' : 'Override & mark Done')
+    skip.title = gate.pass
+      ? 'The gate passes on other evidence'
+      : 'In a connected deployment the override reason is posted to Jira as a comment'
+    skip.onclick = async () => { close(); await doStage(r, 'done', !gate.pass) }
+    const y = el('button', 'tb primary', 'Add link & mark Done')
+    y.onclick = async () => {
+      const u = url.value.trim()
+      if (!/^https?:\/\/\S+$/.test(u)) { note.className = 'note err'; note.textContent = 'Paste an http(s) URL first, or use the button beside this one.'; return }
       try {
-        await api(`/api/rows/${r.id}/links`, { method: 'POST', body: { type: sel.value, url: url.value.trim() } })
-        close(); await setStage(r, 'done')
+        await api(`/api/rows/${r.id}/links`, { method: 'POST', body: { type: sel.value, url: u } })
+        close()
+        await doStage(r, 'done')
       } catch (e) { note.className = 'note err'; note.textContent = e.message }
     }
-    const ov = el('button', 'tb', 'Close anyway')
-    ov.onclick = async () => {
-      close()
-      const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage: 'done', override: true } })
-      if (res.spawn?.templates?.length) await spawnFlow(r, res.spawn.templates)
-      await refresh()
-    }
-    a.append(c, ov, addL); m.append(a)
+    a.append(c, skip, y); m.append(a)
+    url.focus()
   })
 }
 
@@ -1695,12 +1725,14 @@ function cardFor(r) {
     lk.title = r.values.links.map((l) => `${l.type}: ${l.url}`).join('\n')
     row.append(lk)
   }
-  if (r.comments || r.commentedSinceClear) {
-    const b = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : ''),
-      r.commentedSinceClear ? '✓' : `💬${r.comments}`)
+  {
+    const b = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : r.comments ? '' : ' blank'),
+      r.commentedSinceClear ? '✓' : `💬${r.comments || ''}`)
     b.title = r.commentedSinceClear
       ? '✓ updated for standup — click to read the comment'
-      : `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last standup clear`
+      : r.comments
+        ? `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last standup clear`
+        : 'Add a comment'
     b.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
     row.append(b)
   }
@@ -1755,11 +1787,17 @@ async function viewKanban() {
     { label: 'This epic', pressed: S.boardScope === 'sheet', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
     { label: 'All epics', pressed: S.boardScope === 'workbook', onClick: () => { S.boardScope = 'workbook'; go('kanban') } },
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
-      title: 'Standup: mark every current comment as seen. Nothing is deleted — rows commented on afterwards show as updated.',
-      onClick: () => standupModal(
-        S.boardScope === 'sheet' ? S.boot.sheets.find((x) => x.id === S.sheetId) : null,
-        boardRows,
-        S.boardScope === 'sheet' ? sheetName : 'all epics') },
+      title: 'One click: marks every current comment as seen. Nothing is deleted — rows commented on afterwards get their ✓ back.',
+      onClick: async () => {
+        if (S.boardScope === 'sheet' && S.sheetId) {
+          const res = await guard(() => api(`/api/sheets/${S.sheetId}/comments/clear-status`, { method: 'POST' }), null)
+          toast(res.note ?? 'Status cleared — ticks reset. Comments are kept.')
+        } else {
+          const res = await guard(() => api('/api/comments/clear-status', { method: 'POST' }), null)
+          toast(`Ticks reset across ${res.sheets} epics. All ${res.kept} comments kept.`)
+        }
+        await refresh()
+      } },
     ...jiraButtons(S.boardScope === 'sheet'
       ? { sheetId: S.sheetId, label: `Kanban — ${sheetName}` }
       : { label: 'Kanban — all epics' }),

@@ -24,6 +24,8 @@ const DEFAULT_FIELDS: Array<[string, string, string, string, number, number]> = 
   ['owner', 'Owner', 'user', '["feat","task","subtask"]', 130, 0],
   ['co_owner', 'Co-owner', 'user', '["feat","task"]', 130, 1],
   ['reviewer', 'Reviewer', 'user', '["feat","task"]', 130, 1],
+  ['component', 'Component', 'select', '["epic","feat","task","subtask"]', 130, 0],
+  ['subcomponent', 'Sub-component', 'select', '["epic","feat","task","subtask"]', 140, 0],
   ['links', 'Links', 'links', '["feat","task","subtask"]', 90, 0],
   ['labels', 'Labels', 'labels', '["feat","task","subtask"]', 150, 0],
 ]
@@ -38,6 +40,9 @@ const KPIS: Array<[string, string, string]> = [
   ['cost', 'Infra cost −15%', 'amber'],
   ['techdebt', 'Tech debt paydown', 'grey'],
 ]
+const COMPONENTS = ['Auth', 'Billing', 'Mobile', 'Platform', 'Data']
+const SUBCOMPONENTS = ['API', 'Web UI', 'Worker', 'Schema', 'Infra']
+
 const EXTRA_LABELS: Array<[string, string]> = [
   ['platform', 'blue'], ['q1-goal', 'green'], ['security', 'red'],
   ['mobile', 'purple'], ['infra', 'amber'], ['wip', 'grey'],
@@ -78,9 +83,10 @@ type SeedRow = {
   manual?: boolean
 }
 
-const SHEETS: Array<{ name: string; code: string; key: string; owner: string; rows: SeedRow[] }> = [
+const SHEETS: Array<{ name: string; code: string; key: string; owner: string; component?: string; subcomponent?: string; rows: SeedRow[] }> = [
   {
     name: 'Unified Auth', code: 'UA', key: 'PROJ-123', owner: 'rkumar',
+    component: 'Auth', subcomponent: 'API',
     rows: [
       { level: 'feat', key: 'PROJ-456', summary: 'SSO handshake', stage: 'in_progress', dur: 0, owner: 'rkumar', reviewer: 'pnair', pri: 'High', kpi: ['latency'], labels: ['platform', 'q1-goal'], committed: 1, links: 2 },
       { level: 'task', key: 'PROJ-460', summary: 'Build OIDC shim', stage: 'done', dur: 12, startAt: 0, owner: 'asharma', reviewer: 'pnair', pri: 'High', kpi: ['latency'], labels: ['platform'], committed: 1, links: 1 },
@@ -96,6 +102,7 @@ const SHEETS: Array<{ name: string; code: string; key: string; owner: string; ro
   },
   {
     name: 'Billing v2', code: 'BV', key: 'PROJ-204', owner: 'asharma',
+    component: 'Billing', subcomponent: 'Worker',
     rows: [
       { level: 'feat', key: 'PROJ-610', summary: 'Metered usage pipeline', stage: 'in_progress', dur: 0, owner: 'asharma', reviewer: 'rkumar', pri: 'High', kpi: ['cost'], labels: ['q1-goal'], committed: 1, links: 1 },
       { level: 'task', key: 'PROJ-611', summary: 'Usage event ingest', stage: 'in_progress', dur: 15, pred: 'UA:PROJ-460', owner: 'asharma', pri: 'High', kpi: ['cost'], labels: ['q1-goal'], committed: 1, links: 1 },
@@ -107,6 +114,7 @@ const SHEETS: Array<{ name: string; code: string; key: string; owner: string; ro
   },
   {
     name: 'Mobile shell', code: 'MS', key: 'PROJ-310', owner: 'pnair',
+    component: 'Mobile', subcomponent: 'Web UI',
     rows: [
       { level: 'feat', key: 'PROJ-700', summary: 'Offline cache', stage: 'done', dur: 0, owner: 'pnair', pri: 'Medium', kpi: ['onboarding'], labels: ['mobile'], committed: 1, links: 2 },
       { level: 'task', key: 'PROJ-701', summary: 'Local store schema', stage: 'done', dur: 9, startAt: 0, owner: 'pnair', pri: 'Medium', labels: ['mobile'], committed: 1, links: 1 },
@@ -187,7 +195,13 @@ export function seedDemo(): { workbookId: number } {
         `INSERT INTO field_def (workbook_id,key,label,kind,levels,position,width,hidden,config)
          VALUES (?,?,?,?,?,?,?,?,?)`,
         workbookId, key, label, kind, levels, i, width, hidden,
-        key === 'kpi_alignment' ? JSON.stringify({ options: KPIS.map(([k, l, c]) => ({ id: k, label: l, color: c })) }) : '{}',
+        key === 'kpi_alignment'
+          ? JSON.stringify({ options: KPIS.map(([k, l, c]) => ({ id: k, label: l, color: c })) })
+          : key === 'component'
+            ? JSON.stringify({ inherit: true, options: COMPONENTS.map((x) => ({ id: x.toLowerCase().replace(/\W+/g, '-'), label: x })) })
+            : key === 'subcomponent'
+              ? JSON.stringify({ inherit: true, options: SUBCOMPONENTS.map((x) => ({ id: x.toLowerCase().replace(/\W+/g, '-'), label: x })) })
+              : '{}',
       )
       fieldIds.set(key!, get<{ id: number }>('SELECT id FROM field_def WHERE workbook_id=? AND key=?', workbookId, key)!.id)
     })
@@ -216,6 +230,14 @@ export function seedDemo(): { workbookId: number } {
         sh.key, 'synced', userIds.get(sh.owner) ?? null, t0, t0,
       )
       const epicRowId = get<{ id: number }>('SELECT id FROM row ORDER BY id DESC LIMIT 1')!.id
+      // Set Component/Sub-component once on the EPIC; everything under it
+      // inherits unless it overrides.
+      for (const [key, val] of [['component', sh.component], ['subcomponent', sh.subcomponent]] as const) {
+        const fid = fieldIds.get(key)
+        if (!fid || !val) continue
+        run('INSERT INTO cell (row_id,field_id,value,dirty,updated_at) VALUES (?,?,?,0,?)',
+          epicRowId, fid, JSON.stringify({ id: val.toLowerCase().replace(/\W+/g, '-'), value: val }), t0)
+      }
       keyToRowId.set(sh.key, epicRowId)
       keyToRowId.set(`${sh.code}:${sh.key}`, epicRowId)
 

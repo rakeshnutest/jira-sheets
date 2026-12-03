@@ -373,6 +373,37 @@ export function registerMutate(app: FastifyInstance) {
     return { ok: true }
   })
 
+  /**
+   * Reset the standup comment status for a sheet. This does NOT delete any
+   * comment — it records "everything before now is already seen", so rows that
+   * get a comment afterwards show as updated. Safe to run before every standup.
+   */
+  app.post<{ Params: { id: string } }>('/api/sheets/:id/comments/clear-status', async (req, reply) => {
+    const id = Number(req.params.id)
+    if (!get('SELECT 1 FROM sheet WHERE id=?', id)) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such sheet' } })
+    }
+    const kept = get<{ n: number }>(
+      'SELECT COUNT(*) n FROM comment c JOIN row r ON r.id=c.row_id WHERE r.sheet_id=?', id,
+    )?.n ?? 0
+    run('UPDATE sheet SET comments_cleared_at=?, updated_at=? WHERE id=?', now(), now(), id)
+    run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+      'comments.status.clear', 'sheet', String(id), JSON.stringify({ kept }), now())
+    return { ok: true, kept, note: `Status reset. All ${kept} comment${kept === 1 ? '' : 's'} are kept.` }
+  })
+
+  /** Reset the status across every sheet at once — the whole-standup button. */
+  app.post('/api/comments/clear-status', async () => {
+    const sheets = all<{ id: number }>('SELECT id FROM sheet WHERE archived_at IS NULL')
+    const kept = get<{ n: number }>('SELECT COUNT(*) n FROM comment')?.n ?? 0
+    tx(() => {
+      for (const s of sheets) run('UPDATE sheet SET comments_cleared_at=? WHERE id=?', now(), s.id)
+      run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+        'comments.status.clear.all', 'workbook', '*', JSON.stringify({ sheets: sheets.length, kept }), now())
+    })
+    return { ok: true, sheets: sheets.length, kept }
+  })
+
   /** Clear every comment on a row. Local only — nothing is deleted in Jira. */
   app.delete<{ Params: { id: string } }>('/api/rows/:id/comments', async (req, reply) => {
     const id = Number(req.params.id)

@@ -86,6 +86,22 @@ export function wdDiff(from: Date, to: Date, cal: Cal): number {
   return fwd ? n : -n
 }
 
+/**
+ * Working days in [start, end] inclusive — the inverse of addWorkingDays, so
+ * typing an end date yields the duration that reproduces it.
+ */
+export function workingDaysInclusive(start: Date, end: Date, cal: Cal, unit: 'd' | 'ed' = 'd'): number {
+  if (end < start) return 0
+  if (unit === 'ed') return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1
+  const a = new Date(start)
+  let n = 0, guard = 0
+  while (a <= end && guard++ < 4000) {
+    if (isWorking(a, cal)) n++
+    a.setUTCDate(a.getUTCDate() + 1)
+  }
+  return n
+}
+
 /** Shift by a lag, in working or elapsed days. Negative = lead. */
 function shift(d: Date, lag: number, cal: Cal, unit: 'd' | 'ed'): Date {
   if (!lag) return new Date(d)

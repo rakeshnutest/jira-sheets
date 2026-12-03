@@ -27,9 +27,9 @@ const DEP_TYPES = [['FS', 'Finish → Start'], ['SS', 'Start → Start'], ['FF',
 const S = {
   boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
   ganttScope: 'sheet', ganttColor: 'feat', ganttZoom: 'week',
-  showDeps: true, showCrit: true, showSlack: false,
+  showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
-  boardShowAll: false, boardScope: 'workbook', admPanel: 'jira', admin: false, sheetFilter: '',
+  boardScope: 'workbook', admPanel: 'jira', admin: false, sheetFilter: '',
 }
 
 /* ---------- chips ---------- */
@@ -82,8 +82,78 @@ function barColorFor(b) {
 }
 const rowName = (r) => `${r.issueKey ?? '#' + (r.serial ?? r.id)} ${r.summary}`
 
+/* ---------- hover card ---------- */
+let hoverTimer = null
+
+function hideHover() {
+  clearTimeout(hoverTimer)
+  $('#hovercard')?.remove()
+}
+
+/** Description + latest comment, without having to open the row. */
+function showHover(anchor, r) {
+  hideHover()
+  const hasDesc = !!(r.description && r.description.trim())
+  const hasComment = !!r.lastComment
+  if (!hasDesc && !hasComment) return
+
+  const h = el('div', 'hovercard'); h.id = 'hovercard'
+  const hd = el('div', 'hc-head')
+  hd.append(el('span', 'key', r.issueKey ?? `#${r.serial ?? ''}`))
+  hd.append(el('span', null, r.summary))
+  h.append(hd)
+
+  if (hasDesc) {
+    h.append(el('div', 'hc-label', 'Description'))
+    const d = el('div', 'hc-body')
+    const text = r.description.trim()
+    d.textContent = text.length > 600 ? text.slice(0, 600) + '…' : text
+    h.append(d)
+  }
+  if (hasComment) {
+    const lbl = el('div', 'hc-label')
+    lbl.append(el('span', null, 'Latest comment'))
+    if (r.commentedSinceClear) {
+      const u = el('span', 'chip upd', '✓ new'); u.style.marginLeft = '6px'; lbl.append(u)
+    }
+    if (r.comments > 1) {
+      const n = el('span', null, ` · ${r.comments} total`); n.style.opacity = '.7'; lbl.append(n)
+    }
+    h.append(lbl)
+    const meta = el('div', 'hc-meta')
+    meta.append(el('strong', null, r.lastComment.author))
+    if (r.lastComment.at) meta.append(el('span', null, new Date(r.lastComment.at).toLocaleString()))
+    if (r.lastComment.pending) meta.append(el('span', 'chip', 'not posted to Jira'))
+    h.append(meta)
+    const b = el('div', 'hc-body'); b.textContent = r.lastComment.body
+    h.append(b)
+  }
+  if (!hasComment) h.append(el('div', 'hc-meta', 'No comments yet'))
+
+  document.body.append(h)
+  const a = anchor.getBoundingClientRect()
+  const w = h.offsetWidth, ht = h.offsetHeight
+  // Prefer below-right; flip when it would leave the viewport.
+  let left = Math.min(a.left, innerWidth - w - 12)
+  let top = a.bottom + 6
+  if (top + ht > innerHeight - 8) top = Math.max(8, a.top - ht - 6)
+  h.style.left = Math.max(8, left) + 'px'
+  h.style.top = top + 'px'
+}
+
+function attachHover(node, r) {
+  node.addEventListener('mouseenter', () => {
+    clearTimeout(hoverTimer)
+    hoverTimer = setTimeout(() => showHover(node, r), 380)
+  })
+  node.addEventListener('mouseleave', hideHover)
+  // Never let a hover card linger over a dialog.
+  node.addEventListener('mousedown', hideHover)
+}
+
 /* ---------- overlays ---------- */
 function popover(anchor, build) {
+  hideHover()
   closePop()
   const scrim = el('div'); scrim.id = 'scrim'; scrim.onclick = closePop
   const p = el('div', 'pop'); p.id = 'pop'
@@ -96,14 +166,77 @@ function popover(anchor, build) {
 }
 const closePop = () => { $('#pop')?.remove(); if (!$('#modal')) $('#scrim')?.remove(); document.removeEventListener('keydown', escClose) }
 function escClose(e) { if (e.key === 'Escape') { closePop(); closeModal() } }
+const DISMISS_WORDS = new Set(['cancel', 'close', 'done'])
+
+/**
+ * Give every dialog the same action row, whatever its builder wrote.
+ *
+ * Enforcing this structurally rather than by convention is the only way it
+ * stays true: 24 hand-written dialogs had drifted into three dismiss labels and
+ * inconsistent button order. The rules:
+ *   - the dismiss button is first, and is "Cancel" when the dialog can change
+ *     something, "Close" when it only shows things
+ *   - the primary action is last
+ *   - a dialog with no action row gets a Close, so there is always a way out
+ *   - ⌘/Ctrl+Enter triggers the primary; Esc dismisses (handled by escClose)
+ */
+function normalizeDialog(m, close) {
+  let acts = m.querySelector('.acts')
+  if (!acts) {
+    acts = el('div', 'acts')
+    const c = el('button', 'tb', 'Close')
+    c.onclick = () => close()
+    acts.append(c)
+    m.append(acts)
+    return
+  }
+  const buttons = [...acts.querySelectorAll('button')]
+  const primary = buttons.find((b) => b.classList.contains('primary') || b.classList.contains('danger'))
+  const dismissals = buttons.filter((b) => DISMISS_WORDS.has(b.textContent.trim().toLowerCase()))
+  // Dialogs that rebuild their body asynchronously get normalised more than
+  // once; keep a single dismiss so repeat runs cannot stack them up.
+  const dismiss = dismissals[0]
+  for (const extra of dismissals.slice(1)) extra.remove()
+  const others = buttons.filter((b) => b !== primary && !dismissals.includes(b))
+
+  if (dismiss) {
+    // "Close" reads wrong on a dialog that commits something, and "Cancel"
+    // reads wrong on one that only displays.
+    dismiss.textContent = primary ? 'Cancel' : 'Close'
+    acts.prepend(dismiss)
+  } else if (!primary && !others.length) {
+    const c = el('button', 'tb', 'Close'); c.onclick = () => close(); acts.prepend(c)
+  }
+  for (const b of others) acts.append(b)
+  if (primary) {
+    acts.append(primary)
+    m.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !primary.disabled) { e.preventDefault(); primary.click() }
+    })
+  }
+  // Destructive primaries are styled, not merely worded.
+  if (primary && /\b(delete|remove|clear|purge|reset)\b/i.test(primary.textContent)) {
+    primary.classList.add('danger'); primary.classList.remove('primary')
+  }
+}
+
 function modal(build) {
+  hideHover()
   closeModal()
-  if (!$('#scrim')) { const s = el('div'); s.id = 'scrim'; s.style.zIndex = 55; document.body.append(s) }
+  if (!$('#scrim')) {
+    const sc = el('div'); sc.id = 'scrim'; sc.style.zIndex = 55
+    sc.onclick = () => closeModal()
+    document.body.append(sc)
+  }
   const m = el('div', 'modal'); m.id = 'modal'
   build(m, closeModal)
+  normalizeDialog(m, closeModal)
   document.body.append(m)
   document.addEventListener('keydown', escClose)
-  m.querySelector('input,textarea,select,button')?.focus()
+  // Focus the first real input, not whatever button happens to be first.
+  const f = m.querySelector('input:not([type=checkbox]),textarea,select') ?? m.querySelector('.acts button:last-child')
+  f?.focus()
+  if (f && f.tagName === 'INPUT' && f.type !== 'date') f.select?.()
 }
 const closeModal = () => { $('#modal')?.remove(); if (!$('#pop')) $('#scrim')?.remove() }
 
@@ -207,14 +340,31 @@ function renderRail() {
     meta.append(el('span', 'key', s.epic_issue_key ?? '—'))
     meta.append(stageChip(s.stage, false, false))
     meta.append(el('span', null, `${s.done}/${s.total}`))
-    const k = el('button', 'tb', '⊞')
-    k.title = `Kanban for ${s.name}`; k.style.cssText = 'padding:0 5px;margin-left:auto'
-    k.onclick = (e) => { e.stopPropagation(); S.sheetId = s.id; S.boardScope = 'sheet'; go('kanban') }
-    const g = el('button', 'tb', '▭')
-    g.title = `Gantt for ${s.name}`; g.style.cssText = 'padding:0 5px'
-    g.onclick = (e) => { e.stopPropagation(); S.sheetId = s.id; S.ganttScope = 'sheet'; go('gantt') }
-    meta.append(k, g)
+    if (s.overdue) {
+      const o = el('span', 'chip late', `⚠${s.overdue}`)
+      o.title = `${s.overdue} row${s.overdue === 1 ? '' : 's'} past the end date`
+      meta.append(o)
+    }
+    if (s.updated) {
+      const u = el('span', 'chip upd', `💬${s.updated}`)
+      u.title = `${s.updated} of ${s.total} rows updated since the comment status was cleared`
+      meta.append(u)
+    }
     b.append(nm, meta)
+    // Per-epic views get their own labelled row. They were previously icon-only
+    // and hidden until hover, which made them undiscoverable — a navigation
+    // control should never be invisible.
+    const acts = el('div', 'sheetacts')
+    for (const [label, title, run] of [
+      ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.boardScope = 'sheet'; go('kanban') }],
+      ['▭ Gantt', `Gantt for ${s.name}`, () => { S.sheetId = s.id; S.ganttScope = 'sheet'; go('gantt') }],
+    ]) {
+      const btn = el('button', 'tb mini', label)
+      btn.title = title
+      btn.onclick = (e) => { e.stopPropagation(); run() }
+      acts.append(btn)
+    }
+    b.append(acts)
     b.onclick = () => { S.sheetId = s.id; go('sheet') }
     b.oncontextmenu = (e) => { e.preventDefault(); sheetMenu(e.currentTarget, s) }
     wrap.append(b)
@@ -258,6 +408,7 @@ function sheetMenu(anchor, s) {
 }
 
 async function go(view) {
+  hideHover()
   S.view = view
   renderRail()
   $('#epic').hidden = true; $('#subbar').hidden = true
@@ -305,38 +456,12 @@ async function viewSheet() {
   const { rows } = await api(`/api/sheets/${S.sheetId}/rows`)
   S.rows = rows
   const epicRow = rows.find((r) => r.level === 'epic')
+  const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
+  const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
 
   topbar([
     sheet.name, { el: el('span', 'ekey', sheet.epic_issue_key ?? 'not in Jira') }, 'spacer',
     { label: `⇧ Push${sheet.dirty ? ' ' + sheet.dirty : ''}`, primary: true, onClick: () => pushDialog({ sheetId: S.sheetId, label: sheet.name }) },
-    { label: '💬', title: 'Comments across this epic', onClick: (e) => popover(e.currentTarget, (p, close) => {
-        p.append(el('div', 'hd', 'Comments — this epic'))
-        const total = S.rows.reduce((n, x) => n + (x.comments || 0), 0)
-        const info = el('div'); info.style.cssText = 'padding:3px 9px;font-size:11.5px;color:var(--fg-mute)'
-        info.textContent = `${total} comment${total === 1 ? '' : 's'} across ${S.rows.filter((x) => x.comments).length} rows`
-        p.append(info)
-        p.append(el('div', 'sep'))
-        const clr = el('button', null, 'Clear all comments in this epic')
-        clr.disabled = !total
-        clr.onclick = () => {
-          close()
-          modal((m2, c2) => {
-            m2.append(el('h3', null, `Clear ${total} comments?`))
-            m2.append(el('div', 'note warn', 'Removes them from this app only — Jira keeps its own copies, and a refresh pulls them back.'))
-            const a2 = el('div', 'acts')
-            const x2 = el('button', 'tb', 'Cancel'); x2.onclick = c2
-            const y2 = el('button', 'tb', 'Clear all')
-            y2.onclick = async () => {
-              c2()
-              const res = await guard(() => api(`/api/sheets/${S.sheetId}/comments`, { method: 'DELETE' }), null)
-              toast(`${res.removed} comment${res.removed === 1 ? '' : 's'} cleared locally.`, 'warn', 5500)
-              await refresh()
-            }
-            a2.append(x2, y2); m2.append(a2)
-          })
-        }
-        p.append(clr)
-      }) },
     { label: '⊞ Kanban', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
     { label: '▭ Gantt', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.sheetId }) },
@@ -353,7 +478,7 @@ async function viewSheet() {
     const sc = stageChip(epicRow.stage, epicRow.blocked, false)
     sc.style.cursor = 'pointer'; sc.onclick = (e) => stageMenu(e.currentTarget, epicRow)
     l1.append(sc)
-    const cc = commitChip(epicRow.committed); cc.onclick = () => cycleCommit(epicRow); l1.append(cc)
+
     const pv = epicRow.values?.priority?.value
     const pb = el('button', 'tb', pv ? `${PRI_ICON[pv]} ${pv}` : 'Priority ▾')
     pb.style.padding = '1px 7px'; pb.onclick = (e) => pickOne(e.currentTarget, 'Priority', PRIORITIES.map((x) => [x, `${PRI_ICON[x]} ${x}`]), pv, (v) => setCell(epicRow, 'priority', v ? { id: v, value: v } : null))
@@ -373,13 +498,31 @@ async function viewSheet() {
   if (epicRow?.start) l2.append(el('span', null, `${epicRow.start} → ${epicRow.end}`))
   const crit = rows.filter((r) => r.critical).length
   if (crit) l2.append(el('span', 'critmark', `${crit} on critical path`))
+  const late = rows.filter((r) => r.overdue)
+  if (late.length) {
+    const w = el('span', 'late-pill', `⚠ ${late.length} overdue`)
+    w.title = late.map((r) => `${r.issueKey ?? r.summary} — ${r.overdueDays}d late`).join('\n')
+    l2.append(w)
+  }
+  // Standup progress — the number people actually read in the meeting.
+  if (reportable.length) {
+    const su = el('span')
+    su.style.cssText = updatedCount === reportable.length
+      ? 'color:var(--s-done-fg);font-weight:600'
+      : updatedCount ? 'color:var(--fg)' : ''
+    su.textContent = `Standup: ${updatedCount}/${reportable.length} updated`
+    su.title = sheet.commentsClearedAt
+      ? `Status cleared ${new Date(sheet.commentsClearedAt).toLocaleString()}`
+      : 'Status has never been cleared — every comment counts as an update'
+    l2.append(su)
+  }
   ep.append(l2)
 
   const t = el('table', 'grid')
   const BUILTIN = ['summary', 'description', 'priority', 'kpi_alignment', 'owner', 'links', 'labels']
   // Any column added in the admin dashboard shows up here automatically.
   const custom = (S.boot.fields ?? []).filter((f) => !BUILTIN.includes(f.key) && !f.hidden)
-  const cols = ['#', 'Summary', 'Key', 'Stage', 'Cmt', 'Predecessors', 'Dur', 'Start', 'End', 'Slack',
+  const cols = ['#', 'Summary', 'Key', 'Stage', 'Predecessors', 'Dur', 'Start', 'End', 'Slack',
     'Priority', 'KPI', 'Owner', '🔗', 'Labels', ...custom.map((f) => f.label), '⇧', '']
   const thead = el('thead'); const htr = el('tr')
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
@@ -401,7 +544,7 @@ async function viewSheet() {
 }
 
 function rowTr(r, rows, custom = []) {
-  const tr = el('tr', `lvl-${r.level}`)
+  const tr = el('tr', `lvl-${r.level}` + (r.overdue ? ' overdue' : ''))
   const hasKids = rows.some((x) => x.parentId === r.id)
   // Only flag the gate where closing is actually in play — a 🔒 on every
   // not-started row is noise, not information.
@@ -427,16 +570,31 @@ function rowTr(r, rows, custom = []) {
   txt.title = 'Double-click to edit'; txt.style.cursor = 'text'
   txt.ondblclick = () => editSummary(r, txt)
   tree.append(txt)
-  const cb = el('button', 'chip' + (r.comments ? '' : ' blank'), `💬${r.comments || ''}`)
-  cb.title = 'Comments'; cb.onclick = () => commentsModal(r); tree.append(cb)
+  // Standup status: green tick = commented since the status was last cleared.
+  const cb = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : r.comments ? '' : ' blank'),
+    `💬${r.comments || ''}`)
+  cb.title = r.commentedSinceClear
+    ? `Updated — commented ${r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleString() : 'recently'}`
+    : r.comments
+      ? `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the status was cleared`
+      : 'No comments'
+  cb.onclick = () => commentsModal(r)
+  attachHover(cb, r)
+  tree.append(cb)
   sum.append(tree); tr.append(sum)
+  attachHover(sum, r)
 
-  const k = el('td'); k.append(el('span', 'key' + (r.issueKey ? '' : ' none'), r.issueKey ?? 'push to create')); tr.append(k)
+  const k = el('td'); k.append(el('span', 'key' + (r.issueKey ? '' : ' none'), r.issueKey ?? 'push to create'))
+  if (r.committed === 1 && r.level !== 'epic') {
+    const cp = el('span', 'chip committed-tag', 'committed')
+    cp.title = 'On the Kanban. Change this on the Commit board or the row menu.'
+    k.append(cp)
+  }
+  tr.append(k)
 
   const st = el('td'); const sc = stageChip(r.stage, r.blocked, gateLocked)
   sc.style.cursor = 'pointer'; sc.onclick = (e) => stageMenu(e.currentTarget, r); st.append(sc); tr.append(st)
 
-  const cm = el('td'); const cc = commitChip(r.committed); cc.onclick = () => cycleCommit(r); cm.append(cc); tr.append(cm)
 
   const pd = el('td', 'mono')
   const pb = el('button', 'chip' + (r.predecessors.length ? '' : ' blank'), r.predecessors.length ? r.predecessors.map((p) => p.token + (p.type === 'FS' ? '' : p.type) + (p.lag ? `+${p.lag}d` : '')).join(', ') : '+')
@@ -449,9 +607,26 @@ function rowTr(r, rows, custom = []) {
   const db = el('button', 'chip' + (r.duration != null ? '' : ' blank'), r.duration != null ? `${r.duration}${r.durationUnit === 'ed' ? 'ed' : 'd'}` : '—')
   db.title = 'Edit duration and start'; db.onclick = () => scheduleModal(r); du.append(db); tr.append(du)
 
-  tr.append(el('td', 'mono', r.start ?? '—'))
-  const endTd = el('td', 'mono', r.end ?? '—')
-  if (r.end) endTd.title = 'Computed: Start + Duration over working days'
+  const startTd = el('td', 'mono')
+  const startBtn = el('button', 'chip' + (r.start ? '' : ' blank'), r.start ?? '—')
+  startBtn.title = 'Edit start date'
+  startBtn.onclick = () => scheduleModal(r, 'start')
+  startTd.append(startBtn); tr.append(startTd)
+
+  const endTd = el('td', 'mono')
+  const endBtn = el('button', 'chip' + (r.end ? '' : ' blank'), r.end ?? '—')
+  endBtn.title = 'Edit end date — the duration adjusts to match'
+  endBtn.onclick = () => scheduleModal(r, 'end')
+  endTd.append(endBtn)
+  if (r.overdue) {
+    const w = el('span', 'late', `⚠ ${r.overdueDays}d`)
+    w.title = `Past its end date by ${r.overdueDays} day${r.overdueDays === 1 ? '' : 's'} and not finished`
+    endTd.append(w)
+  } else if (r.dueSoon) {
+    const w = el('span', 'soon', r.dueInDays === 0 ? 'today' : `${r.dueInDays}d`)
+    w.title = r.dueInDays === 0 ? 'Due today' : `Due in ${r.dueInDays} days`
+    endTd.append(w)
+  } else if (r.end) endBtn.title = 'Computed from start + duration. Click to set an end date instead.'
   tr.append(endTd)
   const sl = el('td', 'dur')
   if (r.slack != null) { sl.textContent = `${r.slack}d`; if (r.critical) { sl.className = 'dur critmark'; sl.title = 'On the critical path' } }
@@ -486,8 +661,11 @@ function rowTr(r, rows, custom = []) {
       : Array.isArray(raw) ? raw.map((x) => x.value ?? x.label ?? x.id).join(', ')
       : typeof raw === 'object' ? (raw.displayName ?? raw.value ?? raw.title ?? JSON.stringify(raw))
       : String(raw)
-    const b = el('button', 'chip' + (raw == null ? ' blank' : ''), shown)
-    b.title = `Edit ${f.label}`
+    const inh = r.inheritedFrom?.[f.key]
+    const b = el('button', 'chip' + (raw == null ? ' blank' : inh ? ' inherited' : ''), shown)
+    b.title = inh
+      ? `${f.label}: ${shown} — inherited from ${inh.level.toUpperCase()} "${inh.from}". Set a value here to override.`
+      : `Edit ${f.label}`
     b.onclick = (e) => editCustom(e.currentTarget, r, f)
     td.append(b); tr.append(td)
   }
@@ -689,8 +867,10 @@ function editCustom(anchor, r, f) {
     const options = (cfg.options ?? []).map((o) => [o.id, o.label ?? o.id])
     if (!options.length) return toast(`"${f.label}" has no options — add them in the admin dashboard.`, 'warn')
     if (f.kind === 'select') {
-      return pickOne(anchor, f.label, options, cur?.id, (v) =>
-        setCell(r, f.key, v ? { id: v, value: options.find((o) => o[0] === v)?.[1] } : null))
+      const inhNote = r.inheritedFrom?.[f.key]
+      return pickOne(anchor, inhNote ? `${f.label} — inherited from ${inhNote.from}` : f.label,
+        options, cur?.id,
+        (v) => setCell(r, f.key, v ? { id: v, value: options.find((o) => o[0] === v)?.[1] } : null))
     }
     const sel = new Set((cur ?? []).map((x) => x.id))
     return popover(anchor, (p, close) => {
@@ -720,7 +900,9 @@ function editCustom(anchor, r, f) {
     if (f.kind === 'url') { inp.type = 'url'; inp.placeholder = 'https://…' }
     inp.value = cur == null ? '' : (typeof cur === 'object' ? (cur.value ?? '') : String(cur))
     m.append(inp)
-    m.append(el('div', 'note warn', 'Leave empty to clear — a blank cell pushes null, which is how Jira unsets a field.'))
+    m.append(el('div', 'note warn', (r.inheritedFrom?.[f.key] || cfg.inherit)
+      ? 'Leave empty to fall back to the value inherited from the FEAT or EPIC above.'
+      : 'Leave empty to clear — a blank cell pushes null, which is how Jira unsets a field.'))
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
     const y = el('button', 'tb primary', 'Save')
@@ -791,7 +973,7 @@ async function cycleCommit(r, nextOverride) {
 
   // If this takes the row out of the view the user is looking at, say so and
   // offer it back. A card must never just disappear.
-  const leavesKanban = S.view === 'kanban' && !S.boardShowAll && prev === 1 && next !== true
+  const leavesKanban = S.view === 'kanban' && prev === 1 && next !== true
   if (leavesKanban) {
     toastUndo(
       `${rowName(r)} is now ${COMMIT_WORD[String(next)]}, so it left the Kanban — that board shows committed work only.`,
@@ -1019,36 +1201,107 @@ function editDescription(r) {
   })
 }
 
-function scheduleModal(r) {
+function scheduleModal(r, focus) {
+  const derived = r.level === 'epic' || r.level === 'feat'
   modal((m, close) => {
-    m.append(el('h3', null, 'Schedule'))
-    m.append(el('div', 'step', `${rowName(r)} · End = Start + Duration over working days`))
-    const dur = el('input'); dur.type = 'number'; dur.min = '0'; dur.value = r.duration ?? ''
+    m.append(el('h3', null, 'Dates'))
+    m.append(el('div', 'step', `${rowName(r)} · any two of start, duration and end set the third`))
+
+    if (derived) {
+      m.append(el('div', 'note warn', `This ${r.level.toUpperCase()} spans its children (${r.start ?? '—'} → ${r.end ?? '—'}). Change the dates on the work beneath it.`))
+      const a0 = el('div', 'acts'); const c0 = el('button', 'tb', 'Close'); c0.onclick = close; a0.append(c0); m.append(a0)
+      return
+    }
+
     const st = el('input'); st.type = 'date'; st.value = r.start ?? ''
-    m.append(el('label', null, 'Duration (working days · 0 = milestone · blank = roll up)'), dur)
-    m.append(el('label', null, 'Start date (start-no-earlier-than)'), st)
-    const info = el('div', 'note warn', 'Changing this recomputes every downstream row. Preview first to see whether other epics move.')
-    m.append(info)
+    const du = el('input'); du.type = 'number'; du.min = '0'; du.value = r.duration ?? ''
+    const en = el('input'); en.type = 'date'; en.value = r.end ?? ''
+
+    const grid = el('div', 'inline')
+    const wrap = (label, node, hint) => {
+      const w = el('div'); w.style.flex = '1'
+      w.append(el('label', null, label), node)
+      if (hint) { const h = el('div'); h.style.cssText = 'font-size:10.5px;color:var(--fg-faint);margin-top:2px'; h.textContent = hint; w.append(h) }
+      return w
+    }
+    grid.append(
+      wrap('Start', st, 'start-no-earlier-than'),
+      wrap('Duration (working days)', du, '0 = milestone'),
+      wrap('End', en, 'inclusive'),
+    )
+    m.append(grid)
+
+    const note = el('div', 'note warn', 'Nothing is saved until you apply. Preview first to see whether other epics move.')
+    m.append(note)
+
+    // Local reconciliation so the fields agree before anything is sent. The
+    // server recomputes authoritatively on apply, over the real calendar.
+    const WD = (a, b) => {
+      if (!a || !b || b < a) return null
+      let n = 0
+      for (const d = new Date(a + 'T00:00:00Z'); d.toISOString().slice(0, 10) <= b; d.setUTCDate(d.getUTCDate() + 1)) {
+        const dow = d.getUTCDay()
+        if (dow !== 0 && dow !== 6) n++
+      }
+      return n
+    }
+    const addWD = (a, n) => {
+      if (!a || !n || n < 1) return a
+      const d = new Date(a + 'T00:00:00Z')
+      let left = n - 1, guard = 0
+      while (left > 0 && guard++ < 2000) {
+        d.setUTCDate(d.getUTCDate() + 1)
+        const dow = d.getUTCDay()
+        if (dow !== 0 && dow !== 6) left--
+      }
+      return d.toISOString().slice(0, 10)
+    }
+    let last = 'duration'
+    const sync = (changed) => {
+      last = changed
+      if (changed === 'end' && st.value && en.value) {
+        const n = WD(st.value, en.value)
+        if (n == null) { note.className = 'note err'; note.textContent = 'End is before start.'; return }
+        du.value = String(n)
+        note.className = 'note ok'
+        note.textContent = `${n} working day${n === 1 ? '' : 's'} — weekends excluded. Holidays are applied on the server, so the end may shift by a day or two.`
+      } else if (changed === 'duration' || changed === 'start') {
+        if (st.value && du.value) {
+          en.value = addWD(st.value, Number(du.value))
+          note.className = 'note warn'
+          note.textContent = 'End recalculated from start + duration (holidays applied on apply).'
+        }
+      }
+    }
+    st.onchange = () => sync('start')
+    du.oninput = () => sync('duration')
+    en.onchange = () => sync('end')
+    if (focus === 'end') en.focus(); else if (focus === 'start') st.focus(); else du.focus()
+
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
     const pv = el('button', 'tb', 'Preview blast radius')
     pv.onclick = async () => {
-      if (!st.value) { info.className = 'note err'; info.textContent = 'Set a start date to preview.'; return }
-      const res = await api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body: { preview: true, start: st.value, end: r.end ?? st.value } })
-      if (!res.ok) { info.className = 'note err'; info.textContent = 'Could not preview.'; return }
-      info.className = 'note ' + (res.crossSheet ? 'warn' : 'ok')
-      info.textContent = res.moved.length
-        ? `${res.moved.length} row${res.moved.length > 1 ? 's' : ''} would move — ${res.sheets.map((s) => `${s.name}: ${s.count}${s.crossSheet ? ' (other epic)' : ''}`).join(', ')}`
+      if (!st.value) { note.className = 'note err'; note.textContent = 'Set a start date to preview.'; return }
+      const res = await api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body: { preview: true, start: st.value, end: en.value || r.end || st.value } })
+      if (!res.ok) { note.className = 'note err'; note.textContent = 'Could not preview.'; return }
+      note.className = 'note ' + (res.crossSheet ? 'warn' : 'ok')
+      note.textContent = res.moved.length
+        ? `${res.moved.length} row${res.moved.length > 1 ? 's' : ''} would move — ${res.sheets.map((x) => `${x.name}: ${x.count}${x.crossSheet ? ' (other epic)' : ''}`).join(', ')}`
         : 'Nothing else would move.'
     }
     const y = el('button', 'tb primary', 'Apply')
     y.onclick = async () => {
+      const body = { start: st.value || undefined }
+      // Send whichever the user last set; the other is derived from it.
+      if (last === 'end' && en.value) body.end = en.value
+      else body.duration = du.value === '' ? null : Number(du.value)
       close()
-      const res = await guard(() => api(`/api/rows/${r.id}/schedule`, {
-        method: 'PATCH', body: { duration: dur.value === '' ? undefined : Number(dur.value), start: st.value || undefined },
-      }), null)
+      const res = await guard(() => api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body }), null)
       if (res.cycles?.length) toast('Refused: that would create a dependency cycle. No dates changed.', 'err')
-      else toast(`Rescheduled ${res.scheduled} rows.`)
+      else {
+        toast(`${res.start ?? '—'} → ${res.end ?? '—'} · ${res.duration ?? '—'}d · ${res.scheduled} rows rescheduled`)
+      }
       await refresh()
     }
     a.append(c, pv, y); m.append(a)
@@ -1081,14 +1334,15 @@ function linksModal(r) {
       const sel = el('select'); for (const [v, l] of LINK_TYPES) { const o = el('option', null, l); o.value = v; sel.append(o) }
       const url = el('input'); url.placeholder = 'https://…'
       const row = el('div', 'inline'); sel.style.flex = '0 0 150px'; url.style.flex = '1'
-      const add = el('button', 'tb primary', 'Add')
+      const add = el('button', 'tb', 'Add link')
       add.onclick = async () => {
         if (!url.value.trim()) return
         try { await api(`/api/rows/${r.id}/links`, { method: 'POST', body: { type: sel.value, url: url.value.trim() } }); url.value = ''; render(); refresh() }
         catch (e) { toast(e.message, 'err') }
       }
       row.append(sel, url, add); m.append(row)
-      const a = el('div', 'acts'); const c = el('button', 'tb', 'Done'); c.onclick = close; a.append(c); m.append(a)
+      const a = el('div', 'acts'); const c = el('button', 'tb', 'Close'); c.onclick = close; a.append(c); m.append(a)
+      normalizeDialog(m, close)
     }
     render()
   })
@@ -1148,8 +1402,90 @@ function commentsModal(r) {
       }
       const c = el('button', 'tb', 'Close'); c.onclick = close
       a.append(c); m.append(a)
+      normalizeDialog(m, close)
     }
     render()
+  })
+}
+
+/** Standup controls. Resetting status and deleting comments are different
+ *  things, so they are never one button. */
+function standupModal(sheet, rows, scopeLabel) {
+  const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
+  const updated = reportable.filter((r) => r.commentedSinceClear)
+  const total = rows.reduce((n, x) => n + (x.comments || 0), 0)
+  modal((m, close) => {
+    m.append(el('h3', null, 'Standup — comment status'))
+    m.append(el('div', 'step', sheet
+      ? (sheet.commentsClearedAt
+          ? `${scopeLabel ?? sheet.name} · last cleared ${new Date(sheet.commentsClearedAt).toLocaleString()}`
+          : `${scopeLabel ?? sheet.name} · never cleared`)
+      : `${scopeLabel ?? 'All epics'} · ${rows.length} committed rows on the board`))
+
+    const tbl = el('table', 'list')
+    tbl.innerHTML = '<thead><tr><th>Row</th><th>Status</th><th>Last comment</th></tr></thead><tbody></tbody>'
+    for (const r of reportable) {
+      const tr = el('tr')
+      tr.append(el('td', null, `${r.issueKey ?? '—'} ${r.summary}`.slice(0, 44)))
+      const st = el('td')
+      st.append(r.commentedSinceClear
+        ? Object.assign(el('span', 'chip upd', '✓ updated'), {})
+        : el('span', 'chip blank', 'no update'))
+      tr.append(st)
+      tr.append(el('td', 'mono', r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleDateString() : '—'))
+      tbl.querySelector('tbody').append(tr)
+    }
+    m.append(tbl)
+    m.append(el('div', 'note ok', `${updated.length} of ${reportable.length} rows updated since the last clear.`))
+
+    m.append(el('h3', null, 'Reset for the next standup'))
+    m.append(el('p', 'hint', 'Marks all current comments as seen so every row reads "no update" again. Comments are kept — this only moves the line you measure from.'))
+    const r1 = el('div', 'inline')
+    if (sheet) {
+      const b1 = el('button', 'tb primary', `✓ Clear status for ${sheet.name}`)
+      b1.onclick = async () => {
+        close()
+        const res = await guard(() => api(`/api/sheets/${sheet.id}/comments/clear-status`, { method: 'POST' }), null)
+        toast(res.note ?? 'Status cleared.')
+        await refresh()
+      }
+      r1.append(b1)
+    }
+    const b2 = el('button', 'tb' + (sheet ? '' : ' primary'), '✓ Clear status for every epic')
+    b2.onclick = async () => {
+      close()
+      const res = await guard(() => api('/api/comments/clear-status', { method: 'POST' }), null)
+      toast(`Status cleared across ${res.sheets} epics. All ${res.kept} comments kept.`)
+      await refresh()
+    }
+    r1.append(b2); m.append(r1)
+
+    if (sheet) {
+    m.append(el('h3', null, 'Delete comments'))
+    m.append(el('p', 'hint', 'A different thing entirely: this removes the comment text from this app. Only reach for it to clean up demo or duplicate data.'))
+    const del = el('button', 'tb danger', `Delete all ${total} comments in ${sheet.name}`)
+    del.disabled = !total
+    del.onclick = () => {
+      close()
+      modal((m2, c2) => {
+        m2.append(el('h3', null, `Delete ${total} comments?`))
+        m2.append(el('div', 'note err', 'This deletes the comment text locally. Jira keeps its own copies, so a refresh would pull them back. If you only want the standup markers reset, use Clear status instead.'))
+        const a2 = el('div', 'acts')
+        const x2 = el('button', 'tb', 'Cancel'); x2.onclick = () => { c2(); standupModal(sheet, rows) }
+        const y2 = el('button', 'tb', 'Delete them')
+        y2.onclick = async () => {
+          c2()
+          const res = await guard(() => api(`/api/sheets/${sheet.id}/comments`, { method: 'DELETE' }), null)
+          toast(`${res.removed} comment${res.removed === 1 ? '' : 's'} deleted.`, 'warn', 5500)
+          await refresh()
+        }
+        a2.append(x2, y2); m2.append(a2)
+      })
+    }
+    m.append(del)
+    } // end if (sheet)
+
+    const a = el('div', 'acts'); const c = el('button', 'tb', 'Close'); c.onclick = close; a.append(c); m.append(a)
   })
 }
 
@@ -1246,7 +1582,7 @@ async function viewCommit() {
 }
 
 function cardFor(r) {
-  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.committed !== 1 ? ' ghost' : ''))
+  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.committed !== 1 ? ' ghost' : ''))
   c.style.borderTopColor = featColorVar(r)
   c.draggable = true
   c.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(r.id))
@@ -1268,36 +1604,42 @@ function cardFor(r) {
   t.append(el('span', null, `${r.issueKey ?? '—'} ${r.summary}`))
   c.append(t)
   const row = el('div', 'r')
+  if (r.overdue) {
+    const w = el('span', 'late', `${r.overdueDays}d late`)
+    w.title = `End date was ${r.end} and the work is not finished`
+    row.append(w)
+  } else if (r.dueSoon) row.append(el('span', 'soon', r.dueInDays === 0 ? 'due today' : `due ${r.dueInDays}d`))
   const sc = stageChip(r.stage, r.blocked, false); sc.style.cursor = 'pointer'
   sc.onclick = (e) => { e.stopPropagation(); stageMenu(e.currentTarget, r) }
   row.append(sc)
-  const cc = commitChip(r.committed)
-  if (S.view === 'kanban' && !S.boardShowAll) {
-    // Everything on this board is committed by definition; changing that here
-    // would remove the card you just clicked. Decommit on the Commit board.
-    cc.title = 'Committed — change this on the Commit board'
-    cc.style.cursor = 'default'
-    cc.onclick = (e) => {
-      e.stopPropagation()
-      toastUndo(
-        'Commit state is changed on the Commit board, so nothing vanishes from here.',
-        async () => { S.boardScope = 'workbook'; await go('commit') },
-        7000,
-      )
-      $('#toast')?.querySelector('button')?.replaceChildren(document.createTextNode('Open Commit board'))
-    }
-  } else {
-    cc.onclick = (e) => { e.stopPropagation(); cycleCommit(r) }
-  }
-  row.append(cc)
   const pv = r.values?.priority?.value
-  if (pv) row.append(el('span', 'pri', `${PRI_ICON[pv]}${pv}`))
-  if (r.values?.owner?.displayName) row.append(el('span', null, r.values.owner.displayName))
-  for (const k of r.values?.kpi_alignment ?? []) row.append(el('span', 'chip', k.id))
-  for (const l of r.labels.filter((x) => x !== 'committed')) row.append(labChip(l))
-  if ((r.values?.links ?? []).length) row.append(el('span', 'chip', `🔗${r.values.links.length}`))
-  if (r.comments) { const b = el('button', 'chip', `💬${r.comments}`); b.onclick = (e) => { e.stopPropagation(); commentsModal(r) }; row.append(b) }
+  // Priority as a bare glyph: the word repeated on every card is noise.
+  if (pv) { const p = el('span', 'pri', PRI_ICON[pv] ?? ''); p.title = `Priority: ${pv}`; row.append(p) }
+  if (r.values?.owner?.displayName) row.append(el('span', 'who', r.values.owner.displayName))
+  // Cap the chips: two labels plus a count beats eight chips wrapping.
+  const shownLabels = r.labels.filter((x) => x !== 'committed')
+  for (const l of shownLabels.slice(0, 2)) row.append(labChip(l))
+  if (shownLabels.length > 2) {
+    const more = el('span', 'chip', `+${shownLabels.length - 2}`)
+    more.title = shownLabels.slice(2).join(', ')
+    row.append(more)
+  }
+  if ((r.values?.links ?? []).length) {
+    const lk = el('span', 'chip', `🔗${r.values.links.length}`)
+    lk.title = r.values.links.map((l) => `${l.type}: ${l.url}`).join('\n')
+    row.append(lk)
+  }
+  if (r.comments) {
+    const b = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : ''),
+      `💬${r.comments}`)
+    b.title = r.commentedSinceClear
+      ? 'Has a comment since the last standup clear — click to read'
+      : `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last clear`
+    b.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
+    row.append(b)
+  }
   c.append(row)
+  attachHover(c, r)
   return c
 }
 
@@ -1336,23 +1678,31 @@ async function viewKanban() {
   const qs = new URLSearchParams()
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.boardShowAll) qs.set('showAll', '1')
   if (S.boardScope === 'sheet' && S.sheetId) qs.set('sheetId', S.sheetId)
   const d = await api('/api/board?' + qs)
   const sheetName = S.boot.sheets.find((x) => x.id === S.sheetId)?.name ?? ''
+  const boardRows = d.columns.flatMap((c) => c.rows)
+  const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
   topbar(['⊞ Kanban',
     { el: el('span', 'ekey', (S.boardScope === 'sheet' ? sheetName + ' · ' : 'all epics · ') + 'committed work only') },
     'spacer',
     { label: 'This epic', pressed: S.boardScope === 'sheet', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
     { label: 'All epics', pressed: S.boardScope === 'workbook', onClick: () => { S.boardScope = 'workbook'; go('kanban') } },
-    { label: S.boardShowAll ? 'Hide not-committed' : 'Show not-committed', pressed: S.boardShowAll, onClick: () => { S.boardShowAll = !S.boardShowAll; go('kanban') } },
+    { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
+      title: 'Standup: mark every current comment as seen. Nothing is deleted — rows commented on afterwards show as updated.',
+      onClick: () => standupModal(
+        S.boardScope === 'sheet' ? S.boot.sheets.find((x) => x.id === S.sheetId) : null,
+        boardRows,
+        S.boardScope === 'sheet' ? sheetName : 'all epics') },
     { label: '⬇ Export', onClick: (e) => exportMenu(e, S.boardScope === 'sheet' ? { sheetId: S.sheetId, scope: 'sheet' } : { scope: 'workbook' }) }])
   filterBar(d.shown, d.total, ['labels', 'owners'])
   const bar = $('#subbar')
-  if (S.boardShowAll) {
-    bar.style.background = 'var(--warn-bg)'; bar.style.color = 'var(--warn-fg)'
-    bar.prepend(el('span', null, '⚠ showing not-committed — this is not the real board'))
-  } else bar.append(el('span', null, `· ${d.notCommitted} hidden by the locked commit filter`))
+  bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
+  if (d.notCommitted) {
+    const n = el('span', null, `· ${d.notCommitted} not committed — decide those on the Commit board`)
+    n.style.opacity = '.75'
+    bar.append(n)
+  }
 
   const host = el('div', 'cols')
   for (const c of d.columns) {
@@ -1381,11 +1731,19 @@ const DAYMS = 86400000
 async function viewGantt() {
   const qs = new URLSearchParams({ scope: S.ganttScope })
   if (S.ganttScope === 'sheet') { qs.set('sheetId', S.sheetId); qs.set('pull', 'all') } else qs.set('pull', 'feat')
+  if (S.ganttKanbanOnly) {
+    qs.set('committedOnly', '1')
+    if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
+    if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
+  }
   const d = await api('/api/gantt?' + qs)
   const sheetName = S.boot.sheets.find((s) => s.id === S.sheetId)?.name ?? ''
   topbar(['▭ Gantt', { el: el('span', 'ekey', S.ganttScope === 'global' ? 'global · FEATs across every epic' : sheetName) }, 'spacer',
     { label: 'This epic', pressed: S.ganttScope === 'sheet', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
     { label: 'Global (FEATs)', pressed: S.ganttScope === 'global', onClick: () => { S.ganttScope = 'global'; go('gantt') } },
+    { label: '⊞ Kanban items', pressed: S.ganttKanbanOnly,
+      title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
+      onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt') } },
     { label: '⟳ Recompute', onClick: async () => { const r = await api('/api/schedule/recompute', { method: 'POST' }); toast(`Recomputed ${r.updated} rows · ${r.criticalPath.length} critical`); go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.ganttScope === 'sheet' ? S.sheetId : undefined, scope: S.ganttScope === 'global' ? 'workbook' : 'sheet' }) }])
 
@@ -1411,7 +1769,13 @@ async function viewGantt() {
     const b = el('button', 'tb', z); b.setAttribute('aria-pressed', String(S.ganttZoom === z))
     b.onclick = () => { S.ganttZoom = z; go('gantt') }; bar.append(b)
   }
-  bar.append(el('span', null, `${d.bars.length} bars · ${d.criticalCount} critical · ${d.undated} undated · ${d.holidays.length} holidays`))
+  bar.append(el('span', null,
+    `${d.bars.length} bars · ${d.criticalCount} critical · ${d.undated} undated · ${d.holidays.length} holidays`
+    + (S.ganttKanbanOnly ? ' · Kanban items only' : '')))
+  if (d.overdueCount) {
+    const w = el('span', 'late-pill', `⚠ ${d.overdueCount} overdue`)
+    bar.append(w)
+  }
 
   const bars = d.bars
   const dated = bars.filter((b) => b.start && b.end)
@@ -1516,6 +1880,16 @@ async function viewGantt() {
     const ti = mk('title')
     ti.textContent = `${rowName(b)}\n${b.start} → ${b.end} · ${b.duration ?? '—'}d\nstage ${b.stage} · slack ${b.slack ?? '—'}d${b.critical ? ' · CRITICAL' : ''}${derived ? '\n(derived from children)' : ''}\nclick to edit`
     rect.append(ti); svg.append(rect)
+    if (b.overdue) {
+      // Past its end and unfinished: outline red and mark how far over.
+      rect.setAttribute('stroke', 'var(--blocked-br)')
+      rect.setAttribute('stroke-width', '2')
+      const t = mk('text', { x: x1 + 4, y: y + 11 })
+      t.textContent = `⚠ ${b.overdueDays}d`
+      t.setAttribute('fill', 'var(--blocked-fg)')
+      t.setAttribute('font-weight', '600')
+      svg.append(t)
+    }
     if (b.blocked) {
       rect.setAttribute('fill', 'var(--blocked-bg)')
       rect.setAttribute('stroke', 'var(--blocked-br)')
@@ -1590,7 +1964,7 @@ async function viewGantt() {
     legend.append(el('span', null, 'Stage:'))
     for (const st of STAGES) legend.append(sw(`var(--s-${st}-br, var(--border))`, STAGE_LABEL[st]))
   }
-  legend.append(el('span', null, '· hollow = derived · faded = not committed · red outline = critical · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
+  legend.append(el('span', null, '· hollow = derived · faded = not committed · ⚠ red = past its end date · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
   lg.append(legend); $('#view').append(lg)
 }
 

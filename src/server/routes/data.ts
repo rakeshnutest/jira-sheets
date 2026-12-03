@@ -1,7 +1,7 @@
 /** Read + mutate APIs for the sheet, commit board, Kanban and Gantt (SPEC §11). */
 import type { FastifyInstance } from 'fastify'
 import { all, get, run, tx, now } from '../db/index.ts'
-import { recompute, previewShift } from '../schedule.ts'
+import { recompute, previewShift, loadCalendar, workingDaysInclusive, parse as parseIso } from '../schedule.ts'
 import { isDemo } from './demo.ts'
 
 type RowRec = {
@@ -17,6 +17,12 @@ type RowRec = {
 
 const STAGES = ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] as const
 type Stage = (typeof STAGES)[number]
+/** Stages where work is finished, so a past end date is history, not a problem. */
+const FINISHED: readonly string[] = ['done', 'testing_done', 'automation_done']
+
+const today = () => new Date().toISOString().slice(0, 10)
+const daysBetween = (a: string, b: string) =>
+  Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86_400_000)
 
 function dirtyCount(rowId: number): number {
   return get<{ n: number }>('SELECT COUNT(*) n FROM cell WHERE row_id=? AND dirty=1', rowId)?.n ?? 0
@@ -36,6 +42,34 @@ function featOfRow(r: RowRec): { id: number; key: string | null; name: string; c
   return null
 }
 
+/** Field keys whose config opts into inheritance (Component, Sub-component, …). */
+function inheritableKeys(workbookId: number): string[] {
+  return all<{ key: string; config: string }>(
+    'SELECT key, config FROM field_def WHERE workbook_id=?', workbookId,
+  ).filter((f) => {
+    try { return !!(JSON.parse(f.config || '{}') as { inherit?: boolean }).inherit } catch { return false }
+  }).map((f) => f.key)
+}
+
+/** The nearest ancestor that has an explicit value for this field. */
+function inheritedValue(rowId: number, key: string): { value: unknown; fromId: number; fromSummary: string; fromLevel: string } | null {
+  let cur = get<{ parent_row_id: number | null }>('SELECT parent_row_id FROM row WHERE id=?', rowId)
+  let guard = 0
+  while (cur?.parent_row_id && guard++ < 10) {
+    const pid: number = cur.parent_row_id
+    const hit = get<{ value: string | null }>(
+      `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id
+        WHERE c.row_id=? AND f.key=? AND c.value IS NOT NULL`, pid, key,
+    )
+    if (hit?.value) {
+      const p = get<{ summary: string; level: string }>('SELECT summary, level FROM row WHERE id=?', pid)
+      return { value: JSON.parse(hit.value), fromId: pid, fromSummary: p?.summary ?? '', fromLevel: p?.level ?? '' }
+    }
+    cur = get<{ parent_row_id: number | null }>('SELECT parent_row_id FROM row WHERE id=?', pid)
+  }
+  return null
+}
+
 function hydrate(r: RowRec) {
   const cells = all<{ key: string; kind: string; value: string | null; dirty: number }>(
     `SELECT f.key, f.kind, c.value, c.dirty FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=?`,
@@ -46,6 +80,18 @@ function hydrate(r: RowRec) {
   for (const c of cells) {
     values[c.key] = c.value ? JSON.parse(c.value) : null
     if (c.dirty) dirtyFields.push(c.key)
+  }
+  // Fill blanks from the nearest ancestor, flagged so the UI can show it as
+  // inherited rather than passing it off as the row's own value.
+  const wbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)?.workbook_id ?? 0
+  const inheritedFrom: Record<string, { from: string; level: string }> = {}
+  for (const key of inheritableKeys(wbId)) {
+    if (values[key] != null) continue
+    const inh = inheritedValue(r.id, key)
+    if (inh) {
+      values[key] = inh.value
+      inheritedFrom[key] = { from: inh.fromSummary, level: inh.fromLevel }
+    }
   }
   const rawPreds = all<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
     'SELECT id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency WHERE succ_row_id=?', r.id,
@@ -86,15 +132,58 @@ function hydrate(r: RowRec) {
     start: r.computed_start, end: r.computed_end,
     slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
     committed: r.committed, spawnTemplate: r.spawn_template_id, barColor: r.bar_color,
+    ...(() => {
+      // Past its end date and not finished. Unfinished is the operative part —
+      // a completed task with an old end date is simply done.
+      const t = today()
+      const late = !!r.computed_end && r.computed_end < t && !FINISHED.includes(r.stage ?? '')
+      const dueSoon = !late && !!r.computed_end && !FINISHED.includes(r.stage ?? '')
+        && daysBetween(t, r.computed_end) >= 0 && daysBetween(t, r.computed_end) <= 2
+      return {
+        overdue: late,
+        overdueDays: late && r.computed_end ? daysBetween(r.computed_end, t) : 0,
+        dueSoon,
+        dueInDays: dueSoon && r.computed_end ? daysBetween(t, r.computed_end) : null,
+      }
+    })(),
     syncState: r.sync_state, dirty: dirtyCount(r.id), dirtyFields,
     feat: r.level === 'feat' ? null : featOfRow(r),
     labels: all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', r.id).map((x) => x.name),
     comments: get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', r.id)?.n ?? 0,
+    ...(() => {
+      const clearedAt = get<{ comments_cleared_at: number | null }>(
+        'SELECT comments_cleared_at FROM sheet WHERE id=?', r.sheet_id,
+      )?.comments_cleared_at ?? null
+      const last = get<{ t: number | null }>(
+        'SELECT MAX(COALESCE(jira_created_at, created_at)) t FROM comment WHERE row_id=?', r.id,
+      )?.t ?? null
+      const lastComment = get<{ author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>(
+        `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at, post_state
+           FROM comment WHERE row_id=? ORDER BY COALESCE(jira_created_at, created_at) DESC LIMIT 1`,
+        r.id,
+      )
+      return {
+        lastCommentAt: last,
+        lastComment: lastComment
+          ? {
+              author: lastComment.author_display ?? lastComment.author_name ?? '—',
+              // Trimmed for the hover card; the drawer has the full text.
+              body: lastComment.body.length > 400 ? lastComment.body.slice(0, 400) + '…' : lastComment.body,
+              at: lastComment.at,
+              pending: lastComment.post_state === 'pending',
+            }
+          : null,
+        // "Updated" means: commented since the status was last cleared. With no
+        // clear ever recorded, any comment counts.
+        commentedSinceClear: last != null && (clearedAt == null || last > clearedAt),
+      }
+    })(),
     spawned: all<{ created_issue_key: string | null; template_id: string }>(
       "SELECT created_issue_key, template_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
     ),
     predecessors: preds,
     values,
+    inheritedFrom,
   }
 }
 
@@ -126,7 +215,24 @@ export function registerData(app: FastifyInstance) {
       const epic = get<{ stage: string | null }>(
         "SELECT stage FROM row WHERE sheet_id=? AND level='epic' LIMIT 1", s.id,
       )
-      return { ...s, ...tally, dirty, stage: epic?.stage ?? null }
+      const cleared = get<{ comments_cleared_at: number | null }>(
+        'SELECT comments_cleared_at FROM sheet WHERE id=?', s.id,
+      )?.comments_cleared_at ?? null
+      const updated = get<{ n: number }>(
+        `SELECT COUNT(DISTINCT c.row_id) n
+           FROM comment c JOIN row r ON r.id = c.row_id
+          WHERE r.sheet_id = ? AND r.deleted_at IS NULL AND r.level NOT IN ('feat','epic')
+            AND COALESCE(c.jira_created_at, c.created_at) > ?`,
+        s.id, cleared ?? 0,
+      )?.n ?? 0
+      const overdue = get<{ n: number }>(
+        `SELECT COUNT(*) n FROM row
+          WHERE sheet_id=? AND deleted_at IS NULL AND level NOT IN ('feat','epic')
+            AND computed_end IS NOT NULL AND computed_end < ?
+            AND COALESCE(stage,'') NOT IN ('done','testing_done','automation_done')`,
+        s.id, today(),
+      )?.n ?? 0
+      return { ...s, ...tally, dirty, stage: epic?.stage ?? null, commentsClearedAt: cleared, updated, overdue }
     })
     return {
       demo: isDemo(),
@@ -244,7 +350,7 @@ export function registerData(app: FastifyInstance) {
   app.get<{ Params: { id: string } }>('/api/rows/:id/close-gate', async (req) => closeGate(Number(req.params.id)))
 
   /** Scheduling edit: duration / dates / mode. Returns the blast radius (§7.8). */
-  app.patch<{ Params: { id: string }; Body: { duration?: number; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
+  app.patch<{ Params: { id: string }; Body: { duration?: number | null; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
     '/api/rows/:id/schedule',
     async (req, reply) => {
       const id = Number(req.params.id)
@@ -255,8 +361,31 @@ export function registerData(app: FastifyInstance) {
       if (req.body?.preview && req.body.start && req.body.end) {
         return previewShift(wb.workbook_id, id, req.body.start, req.body.end)
       }
+      // Any two of start / duration / end determine the third. An explicit end
+      // is converted to the duration that reproduces it over working days, so
+      // the schedule stays driven by one quantity rather than two that can drift.
+      let derivedDuration: number | null = null
+      if (req.body?.end) {
+        const sheet = get<{ calendar_id: number | null }>('SELECT calendar_id FROM sheet WHERE id=?', r.sheet_id)
+        const cal = loadCalendar(sheet?.calendar_id ?? null)
+        const startIso = req.body?.start ?? r.computed_start
+        if (!startIso) {
+          return reply.code(400).send({
+            error: { code: 'no_start', message: 'Set a start date before an end date — the duration is measured from it.' },
+          })
+        }
+        if (req.body.end < startIso) {
+          return reply.code(400).send({
+            error: { code: 'end_before_start', message: `End (${req.body.end}) is before start (${startIso}).` },
+          })
+        }
+        derivedDuration = workingDaysInclusive(parseIso(startIso), parseIso(req.body.end), cal,
+          (r.duration_unit === 'ed' ? 'ed' : 'd'))
+      }
+
       tx(() => {
-        if (req.body?.duration !== undefined) run('UPDATE row SET duration=? WHERE id=?', req.body.duration, id)
+        const dur = derivedDuration ?? req.body?.duration
+        if (dur !== undefined && dur !== null) run('UPDATE row SET duration=? WHERE id=?', dur, id)
         if (req.body?.mode) run('UPDATE row SET schedule_mode=? WHERE id=?', req.body.mode, id)
         if (req.body?.start) {
           run(
@@ -266,7 +395,14 @@ export function registerData(app: FastifyInstance) {
         }
       })
       const res = recompute(wb.workbook_id)
-      return { ok: true, scheduled: res.updated, cycles: res.cycles, errors: res.errors }
+      const after = get<{ computed_start: string | null; computed_end: string | null; duration: number | null }>(
+        'SELECT computed_start, computed_end, duration FROM row WHERE id=?', id,
+      )
+      return {
+        ok: true, scheduled: res.updated, cycles: res.cycles, errors: res.errors,
+        start: after?.computed_start ?? null, end: after?.computed_end ?? null, duration: after?.duration ?? null,
+        derivedDuration,
+      }
     },
   )
 
@@ -355,14 +491,15 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Kanban — committed only (§8.4). */
-  app.get<{ Querystring: { labels?: string; owners?: string; showAll?: string; sheetId?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
       if (!wb) return { columns: [] }
       const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
       const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
-      const showAll = req.query.showAll === '1'
+      // The board is committed work, with no escape hatch: an "include
+      // everything" toggle made it stop answering the question it exists for.
       // Scope to one epic, or across the whole workbook.
       const sheetId = Number(req.query.sheetId ?? 0) || null
 
@@ -377,7 +514,7 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate)
 
       const visible = rows.filter((r) => {
-        if (!showAll && r.committed !== 1) return false   // the locked default filter
+        if (r.committed !== 1) return false   // committed work only, always
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -391,7 +528,7 @@ export function registerData(app: FastifyInstance) {
           label: s.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()),
           rows: visible.filter((r) => r.stage === s),
         })),
-        committedOnly: !showAll,
+        committedOnly: true,
         scope: sheetId ? 'sheet' : 'workbook',
         sheetId,
         shown: visible.length,
@@ -402,7 +539,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Gantt (§8.5). scope=sheet|global; FEAT-activity rollup for global. */
-  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string } }>(
     '/api/gantt',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -431,6 +568,29 @@ export function registerData(app: FastifyInstance) {
         return null
       }
       const featAncestor = new Map<number, number | null>(rows.map((r) => [r.id, featOf(r.id)]))
+
+      // "Kanban items" mode: the same set the board shows — committed work only,
+      // with its parents kept so the bars still nest under something.
+      if (req.query.committedOnly === '1') {
+        const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
+        const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
+        const keep = new Set<number>()
+        for (const r of rows) {
+          if (r.level === 'feat' || r.level === 'epic') continue
+          if (r.committed !== 1) continue
+          if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) continue
+          if (wantOwners.length) {
+            const o = (r.values['owner'] as { name?: string } | null)?.name
+            if (!o || !wantOwners.includes(o)) continue
+          }
+          keep.add(r.id)
+          // keep the ancestors so the tree still reads
+          let p = r.parentId
+          let guard = 0
+          while (p && guard++ < 10) { keep.add(p); p = rows.find((x) => x.id === p)?.parentId ?? null }
+        }
+        rows = rows.filter((r) => keep.has(r.id))
+      }
 
       if (pull === 'feat') rows = rows.filter((r) => r.level === 'feat')
 
@@ -488,6 +648,8 @@ export function registerData(app: FastifyInstance) {
         ),
         criticalCount: rows.filter((r) => r.critical).length,
         undated: rows.filter((r) => !r.start).length,
+        overdueCount: rows.filter((r) => r.overdue).length,
+        committedOnly: req.query.committedOnly === '1',
       }
     },
   )

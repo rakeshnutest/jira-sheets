@@ -78,8 +78,9 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   width:100%;text-align:left;transition:background .1s}
 .sheetitem:hover{background:var(--bg-raise)}
 .sheetitem.active{background:var(--sel);border-left-color:var(--accent)}
-.sheetitem .meta .tb{height:20px;opacity:0;transition:opacity .12s}
-.sheetitem:hover .meta .tb,.sheetitem.active .meta .tb{opacity:1}
+.sheetacts{display:flex;gap:6px;margin-top:6px}
+.tb.mini{height:22px;padding:0 8px;font-size:11px;background:var(--bg);border-color:var(--border)}
+.tb.mini:hover{background:var(--accent);color:var(--accent-fg);border-color:transparent}
 .sheetitem .nm{display:flex;align-items:center;gap:6px;font-weight:500}
 .sheetitem .nm span.t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sheetitem .meta{display:flex;gap:7px;align-items:center;margin-top:2px;font-size:11px;color:var(--fg-mute)}
@@ -117,6 +118,15 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 /* NB: deliberately NOT ".empty" — that class is the empty-state panel
    (padding:34px), and reusing the name silently inflated every blank cell. */
 button.chip.blank{border-color:transparent;background:none;color:var(--fg-faint);opacity:.5}
+/* Commented since the last standup clear — the one thing read in the meeting. */
+.chip.upd{background:var(--s-done-bg);color:var(--s-done-fg);border-color:var(--s-done-br);
+  font-weight:600;opacity:1}
+/* Quiet, labelled — replaces the cryptic tri-state circle the grid had. */
+.chip.committed-tag{margin-left:6px;font-size:9.5px;text-transform:uppercase;letter-spacing:.04em;
+  background:var(--s-done-bg);color:var(--s-done-fg);border-color:transparent}
+/* Inherited from an ancestor — shown, but visibly not the row's own value. */
+.chip.inherited{border-style:dashed;color:var(--fg-mute);background:none;opacity:.8}
+tr:hover .chip.inherited{opacity:1}
 tr:hover button.chip.blank,button.chip.blank:hover,button.chip.blank:focus-visible{
   opacity:1;border-color:var(--border);background:var(--bg-sub)}
 .chip.lab{border-color:transparent}
@@ -135,8 +145,8 @@ table.grid th,table.grid td{border-bottom:1px solid var(--border-soft);
   padding:5px 8px;text-align:left;vertical-align:middle;white-space:nowrap}
 /* Vertical rules only where they aid scanning — between groups, not every cell. */
 table.grid th:nth-child(2),table.grid td:nth-child(2),
-table.grid th:nth-child(5),table.grid td:nth-child(5),
-table.grid th:nth-child(10),table.grid td:nth-child(10){border-right:1px solid var(--border-soft)}
+table.grid th:nth-child(4),table.grid td:nth-child(4),
+table.grid th:nth-child(9),table.grid td:nth-child(9){border-right:1px solid var(--border-soft)}
 table.grid thead th{position:sticky;top:0;z-index:3;background:var(--bg-sub);font-size:11px;
   font-weight:500;color:var(--fg-mute);border-bottom:1px solid var(--border)}
 table.grid tbody tr:hover{background:var(--bg-sub)}
@@ -158,14 +168,14 @@ td.sum .tree{display:inline-flex;align-items:center;gap:5px}
 .key{font:11px var(--mono);color:var(--fg-mute)}
 .key.none{color:var(--fg-faint);border-bottom:1px dashed var(--border)}
 td.mono{font:11px var(--mono);letter-spacing:-0.1px}
-/* Key, dates and the narrow numeric columns get just enough room. */
-th:nth-child(3),td:nth-child(3){width:86px}
+/* Key, dates and the narrow numeric columns get just enough room.
+   (Order: # Summary Key Stage Pred Dur Start End Slack …) */
+th:nth-child(3),td:nth-child(3){width:120px}
 th:nth-child(4),td:nth-child(4){width:132px}
-th:nth-child(5),td:nth-child(5){width:40px;text-align:center}
-th:nth-child(6),td:nth-child(6){width:82px}
-th:nth-child(7),td:nth-child(7){width:52px}
-th:nth-child(8),td:nth-child(8),th:nth-child(9),td:nth-child(9){width:88px}
-th:nth-child(10),td:nth-child(10){width:48px}
+th:nth-child(5),td:nth-child(5){width:82px}
+th:nth-child(6),td:nth-child(6){width:52px}
+th:nth-child(7),td:nth-child(7),th:nth-child(8),td:nth-child(8){width:88px}
+th:nth-child(9),td:nth-child(9){width:48px}
 td.dur{text-align:right;font:11px var(--mono)}
 .rowmenu{padding:0 4px;color:var(--fg-mute);border-radius:4px}
 .rowmenu:hover{background:var(--border-soft)}
@@ -194,8 +204,13 @@ td.dur{text-align:right;font:11px var(--mono)}
 .card:active{cursor:grabbing}
 .card:hover{border-color:var(--accent)}
 .card.blk{border-left:3px solid var(--blocked-br)}
-.card .t{font-size:12.5px;margin-bottom:3px;white-space:normal}
-.card .r{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--fg-mute)}
+.card.blk.is-late{border-left-width:3px}
+.card .t{font-size:12.5px;line-height:1.35;margin-bottom:5px;white-space:normal;color:var(--fg)}
+.card .r{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--fg-mute)}
+.card .r .who{font-size:11px}
+.card .pri{font-size:12px;opacity:.75}
+.card .chip,.card .stage{font-size:10px;padding:1px 6px}
+.card .stage{font-weight:500}
 .card.ghost{opacity:.55}
 .selbar{position:sticky;bottom:0;background:var(--bg-raise);border-top:1px solid var(--border);
   padding:7px 13px;display:flex;gap:8px;align-items:center;font-size:12px;flex-wrap:wrap}
@@ -246,6 +261,37 @@ input,select{padding:5px 8px;border:1px solid var(--border);border-radius:6px;ba
 .note.err{background:var(--blocked-bg);color:var(--blocked-fg);border-color:var(--blocked-br)}
 .note.ok{background:var(--s-done-bg);color:var(--s-done-fg);border-color:var(--s-done-br)}
 
+/* ===== overdue ===== */
+.late,.soon{display:inline-block;padding:0 6px;border-radius:99px;font-size:10px;
+  font-weight:600;white-space:nowrap;border:1px solid}
+.late{background:none;color:var(--blocked-fg);border-color:var(--blocked-br)}
+.soon{background:none;color:var(--warn-fg);border-color:var(--warn-br)}
+td .late,td .soon{margin-left:6px}
+.late-pill{color:var(--blocked-fg);font-weight:700}
+/* NB: `.late` is the CHIP. The card modifier is `.is-late` — sharing the name
+   gave every overdue card the chip's pink fill. */
+.chip.late{background:var(--blocked-bg);color:var(--blocked-fg);border-color:var(--blocked-br);
+  font-weight:600;opacity:1}
+/* A thin red edge, never a wash — the row has to stay readable. */
+tr.overdue td:first-child{box-shadow:inset 3px 0 0 var(--blocked-br),1px 0 0 var(--border-soft)}
+tr.overdue td.mono{color:var(--blocked-fg)}
+.card.is-late{border-left:3px solid var(--blocked-br)}
+
+/* ===== hover card ===== */
+.hovercard{position:fixed;z-index:65;max-width:420px;background:var(--bg-raise);
+  border:1px solid var(--border);border-radius:9px;padding:10px 12px;
+  box-shadow:0 10px 32px rgba(0,0,0,.2);pointer-events:none;font-size:12px}
+.hovercard .hc-head{display:flex;gap:7px;align-items:baseline;font-weight:600;
+  margin-bottom:7px;padding-bottom:7px;border-bottom:1px solid var(--border-soft)}
+.hovercard .hc-head span:last-child{white-space:normal}
+.hovercard .hc-label{font-size:10px;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--fg-faint);margin:8px 0 3px;display:flex;align-items:center}
+.hovercard .hc-label:first-of-type{margin-top:0}
+.hovercard .hc-meta{display:flex;gap:8px;align-items:center;font-size:11px;
+  color:var(--fg-mute);margin-bottom:3px;flex-wrap:wrap}
+.hovercard .hc-body{white-space:pre-wrap;color:var(--fg);line-height:1.5;
+  max-height:170px;overflow:hidden;font-size:12px}
+
 /* ===== popovers ===== */
 .pop{position:fixed;z-index:50;background:var(--bg-raise);border:1px solid var(--border);
   border-radius:9px;box-shadow:0 8px 28px rgba(0,0,0,.22);min-width:208px;padding:4px;max-height:76vh;overflow:auto}
@@ -267,5 +313,10 @@ input,select{padding:5px 8px;border:1px solid var(--border);border-radius:6px;ba
 .modal input,.modal textarea,.modal select{width:100%}
 .modal textarea{font:12px var(--mono);min-height:92px;padding:7px 9px;border:1px solid var(--border);
   border-radius:6px;background:var(--bg);color:var(--fg);resize:vertical}
-.modal .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
+/* Dismiss on the left, primary on the right — one shape for every dialog. */
+.modal .acts{display:flex;gap:8px;align-items:center;margin-top:18px;padding-top:14px;
+  border-top:1px solid var(--border-soft);flex-wrap:wrap}
+.modal .acts > button:first-child{margin-right:auto}
+.tb.danger{background:var(--blocked-bg);color:var(--blocked-fg);border-color:var(--blocked-br);font-weight:600}
+.tb.danger:hover{background:var(--blocked-br);color:#fff;border-color:transparent}
 .empty{padding:34px;text-align:center;color:var(--fg-mute);font-size:13px}

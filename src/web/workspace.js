@@ -24,6 +24,36 @@ const PRI_ICON = { Highest: '⇑', High: '↑', Medium: '≡', Low: '↓', Lowes
 const LINK_TYPES = [['commit', 'GitHub commit'], ['pr', 'GitHub PR'], ['gerrit', 'Gerrit change'], ['design', 'Design doc'], ['test', 'Test report'], ['other', 'Other']]
 const DEP_TYPES = [['FS', 'Finish → Start'], ['SS', 'Start → Start'], ['FF', 'Finish → Finish'], ['SF', 'Start → Finish']]
 
+/**
+ * Filters survive view switches AND reloads: a board filtered to JAN-2027 is
+ * still the January board when you come back to the tab. Stored per browser
+ * in localStorage — each person keeps their own dashboard.
+ */
+const FILTER_KEY = 'chia.filters.v1'
+
+function saveFilters() {
+  try {
+    localStorage.setItem(FILTER_KEY, JSON.stringify({
+      labels: [...S.filters.labels],
+      owners: [...S.filters.owners],
+      kpis: [...S.filters.kpis],
+      epics: [...S.epicSel],
+    }))
+  } catch { /* storage full or blocked — filters just become session-only */ }
+}
+
+function restoreFilters() {
+  try {
+    const raw = localStorage.getItem(FILTER_KEY)
+    if (!raw) return
+    const f = JSON.parse(raw)
+    S.filters.labels = new Set(f.labels ?? [])
+    S.filters.owners = new Set(f.owners ?? [])
+    S.filters.kpis = new Set(f.kpis ?? [])
+    S.epicSel = new Set(f.epics ?? [])
+  } catch { /* corrupt state is worth less than a clean start */ }
+}
+
 const S = {
   boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
   ganttScope: 'sheet', ganttColor: 'feat', ganttZoom: 'week',
@@ -310,6 +340,10 @@ async function boot() {
   $('#wbname').textContent = S.boot.workbook.name
   $('#wbkey').textContent = S.boot.workbook.projectKey
   S.sheetId = S.boot.sheets[0]?.id ?? null
+  restoreFilters()
+  // An epic selection referencing deleted sheets would silently blank the
+  // boards — drop stale ids instead.
+  S.epicSel = new Set([...S.epicSel].filter((id) => S.boot.sheets.some((x) => x.id === id)))
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
   await go('sheet')
@@ -443,6 +477,7 @@ function sheetMenu(anchor, s) {
 
 async function go(view) {
   hideHover()
+  saveFilters()
   $('#view').classList.remove('boardhost')
   S.view = view
   renderRail()
@@ -1915,7 +1950,12 @@ function filterBar(shown, total, which) {
   if (which.includes('labels')) mk('labels', 'Labels', S.boot.labels, (l) => l.name, (l) => l.name + (l.is_system ? ' (system)' : ''))
   if (which.includes('owners')) mk('owners', 'Owner', S.boot.people, (p) => p.username, (p) => p.display_name)
   if (which.includes('kpis')) mk('kpis', 'KPI', S.boot.kpis, (k) => k.key, (k) => k.label)
-  bar.append(el('span', null, `${shown} of ${total} shown`))
+  const shownEl = el('span', null, `${shown} of ${total} shown`)
+  if (S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size) {
+    shownEl.title = 'This filter is saved — it stays applied when you leave and come back'
+    shownEl.textContent += ' · saved'
+  }
+  bar.append(shownEl)
   if (S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size) {
     const c = el('button', 'tb', 'clear all')
     c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); go(S.view) }

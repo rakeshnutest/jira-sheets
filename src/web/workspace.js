@@ -1164,6 +1164,7 @@ function rowMenu(anchor, r, rows) {
     add('Update comments', () => commentsModal(r))
     add('Update status', () => stageMenu(anchor, r))
     add('Add predecessor', () => predEditor(anchor, r))
+    add('📌 Pin to Kanban top items', () => pinDialog(r))
     p.append(el('div', 'sep'))
     for (const childLevel of (S.boot.allowedChildren?.[r.level] ?? [])) {
       add(`+ Add ${childLevel.toUpperCase()}`, () => addRow(childLevel, r.id))
@@ -1860,6 +1861,7 @@ async function viewKanban() {
   }
 
   $('#view').classList.add('boardhost')
+  const strip = await topItemsStrip(boardRows)
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')
@@ -1879,7 +1881,99 @@ async function viewKanban() {
     }
     col.append(items); host.append(col)
   }
-  $('#view').innerHTML = ''; $('#view').append(host)
+  $('#view').innerHTML = ''
+  if (strip) $('#view').append(strip)
+  $('#view').append(host)
+}
+
+/**
+ * The "Top items" strip — up to four pinned rows, each with its custom
+ * sentence. This is the line the standup opens with, so it lives above the
+ * columns rather than inside them.
+ */
+async function topItemsStrip(boardRows) {
+  const d = await api('/api/highlights').catch(() => null)
+  if (!d) return null
+  const wrap = el('div', 'topitems')
+  const head = el('div', 'ti-head')
+  head.append(el('span', 'ti-title', `📌 Top items`))
+  head.append(el('span', 'ti-count', `${d.items.length}/${d.max}`))
+  const add = el('button', 'tb mini', '+ Pin an item')
+  add.disabled = d.items.length >= d.max
+  if (add.disabled) add.title = `Holds ${d.max} — remove one first`
+  add.onclick = (e) => popover(e.currentTarget, (p, close) => {
+    p.style.minWidth = '300px'
+    p.append(el('div', 'hd', 'Pin to top'))
+    const pinned = new Set(d.items.map((x) => x.rowId))
+    const cands = boardRows.filter((r) => !pinned.has(r.id))
+    if (!cands.length) p.append(el('div', 'hd', 'Every visible card is already pinned'))
+    for (const r of cands) {
+      const b = el('button')
+      b.append(el('span', 'key', r.issueKey ?? `#${r.serial}`), el('span', null, r.summary.slice(0, 34)))
+      b.onclick = () => { close(); pinDialog(r) }
+      p.append(b)
+    }
+  })
+  head.append(add)
+  wrap.append(head)
+
+  if (!d.items.length) {
+    const hint = el('div', 'ti-empty', 'Nothing pinned. Pin up to four items and give each a sentence — the board then opens with what matters.')
+    wrap.append(hint)
+    return wrap
+  }
+  const row = el('div', 'ti-row')
+  for (const h of d.items) {
+    const card = el('div', 'ti-card' + (h.gone ? ' ghost' : ''))
+    const top = el('div', 'ti-top')
+    top.append(el('span', 'key', h.issueKey ?? `#${h.serial ?? '?'}`))
+    top.append(el('span', 'ti-sum', h.summary))
+    if (h.stage) top.append(stageChip(h.stage, h.blocked, false))
+    const rm = el('button', 'rowmenu', '✕')
+    rm.title = 'Remove from top items'
+    rm.onclick = async () => { await guard(() => api(`/api/highlights/${h.id}`, { method: 'DELETE' }), 'Unpinned'); go('kanban') }
+    top.append(rm)
+    card.append(top)
+    const note = el('button', 'ti-note' + (h.note ? '' : ' blank'), h.note ?? 'Add a sentence…')
+    note.title = 'Click to edit the sentence'
+    note.onclick = () => {
+      const inp = el('input'); inp.value = h.note ?? ''; inp.placeholder = 'One sentence on why this is up here'
+      note.replaceWith(inp); inp.focus()
+      let settled = false
+      const doneEdit = async (save) => {
+        if (settled) return
+        settled = true
+        if (save) await api(`/api/highlights/${h.id}`, { method: 'PATCH', body: { note: inp.value } }).catch((e) => toast(e.message, 'err'))
+        go('kanban')
+      }
+      inp.onkeydown = (e) => { if (e.key === 'Enter') doneEdit(true); if (e.key === 'Escape') doneEdit(false) }
+      inp.onblur = () => doneEdit(true)
+    }
+    card.append(note)
+    row.append(card)
+  }
+  wrap.append(row)
+  return wrap
+}
+
+function pinDialog(r) {
+  modal((m, close) => {
+    m.append(el('h3', null, 'Pin to top items'))
+    m.append(el('div', 'step', rowName(r)))
+    const note = el('input')
+    note.placeholder = 'e.g. Blocking the release — needs review by Friday'
+    m.append(el('label', null, 'Custom sentence (shown on the strip)'), note)
+    const a = el('div', 'acts')
+    const c = el('button', 'tb', 'Cancel'); c.onclick = close
+    const y = el('button', 'tb primary', 'Pin')
+    y.onclick = async () => {
+      close()
+      const res = await guard(() => api('/api/highlights', { method: 'POST', body: { rowId: r.id, note: note.value } }), null)
+      toast(`Pinned — slot ${res.slot} of ${res.of}.`)
+      go('kanban')
+    }
+    a.append(c, y); m.append(a)
+  })
 }
 
 /* ======================= GANTT ======================= */

@@ -161,7 +161,7 @@ table.grid th,table.grid td{border-bottom:1px solid var(--border-soft);
 /* Vertical rules only where they aid scanning — between groups, not every cell. */
 table.grid th:nth-child(2),table.grid td:nth-child(2),
 table.grid th:nth-child(4),table.grid td:nth-child(4),
-table.grid th:nth-child(9),table.grid td:nth-child(9){border-right:1px solid var(--border-soft)}
+table.grid th:nth-child(8),table.grid td:nth-child(8){border-right:1px solid var(--border-soft)}
 table.grid thead th{position:sticky;top:0;z-index:3;background:var(--bg-sub);font-size:11px;
   font-weight:500;color:var(--fg-mute);border-bottom:1px solid var(--border)}
 table.grid tbody tr:hover{background:var(--bg-sub)}
@@ -190,7 +190,6 @@ th:nth-child(4),td:nth-child(4){width:132px}
 th:nth-child(5),td:nth-child(5){width:82px}
 th:nth-child(6),td:nth-child(6){width:52px}
 th:nth-child(7),td:nth-child(7),th:nth-child(8),td:nth-child(8){width:88px}
-th:nth-child(9),td:nth-child(9){width:48px}
 td.dur{text-align:right;font:11px var(--mono)}
 .rowmenu{padding:0 4px;color:var(--fg-mute);border-radius:4px}
 .rowmenu:hover{background:var(--border-soft)}

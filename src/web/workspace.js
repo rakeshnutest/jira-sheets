@@ -520,9 +520,40 @@ async function viewSheet() {
     const pb = el('button', 'tb', pv ? `${PRI_ICON[pv]} ${pv}` : 'Priority ▾')
     pb.style.padding = '1px 7px'; pb.onclick = (e) => pickOne(e.currentTarget, 'Priority', PRIORITIES.map((x) => [x, `${PRI_ICON[x]} ${x}`]), pv, (v) => setCell(epicRow, 'priority', v ? { id: v, value: v } : null))
     l1.append(pb)
-    const ob = el('button', 'tb', epicRow.values?.owner?.displayName ?? 'Owner ▾')
-    ob.style.padding = '1px 7px'; ob.onclick = (e) => pickUser(e.currentTarget, epicRow, 'owner')
+    const ob = el('button', 'tb', epicRow.values?.owner?.displayName
+      ? `Main owner: ${epicRow.values.owner.displayName}` : 'Main owner ▾')
+    ob.style.padding = '1px 7px'; ob.title = 'The epic\'s main owner'
+    ob.onclick = (e) => pickUser(e.currentTarget, epicRow, 'owner')
     l1.append(ob)
+    const cob = el('button', 'tb', epicRow.values?.co_owner?.displayName
+      ? `Co-owner: ${epicRow.values.co_owner.displayName}` : 'Co-owner ▾')
+    cob.style.padding = '1px 7px'; cob.title = 'The epic\'s co-owner'
+    cob.onclick = (e) => pickUser(e.currentTarget, epicRow, 'co_owner')
+    l1.append(cob)
+    const docs = (epicRow.values?.links ?? []).filter((l) => l.type === 'design')
+    const db = el('button', 'tb', docs.length ? `📄 Design docs (${docs.length}) ▾` : '📄 Add design doc')
+    db.style.padding = '1px 7px'
+    db.title = docs.length ? 'Open a design doc' : 'Attach the design documents for this epic'
+    // With docs attached the chip is a dropdown: each doc opens directly,
+    // managing lives one entry below. With none, straight to the add dialog.
+    db.onclick = (e) => {
+      if (!docs.length) return designDocsModal(epicRow)
+      popover(e.currentTarget, (p, close) => {
+        p.append(el('div', 'hd', `Design docs — ${docs.length}`))
+        for (const d of docs) {
+          const b = el('button')
+          b.append(el('span', null, '📄'), el('span', null, d.title || d.url.slice(0, 44)))
+          b.title = d.url
+          b.onclick = () => { close(); window.open(d.url, '_blank', 'noreferrer') }
+          p.append(b)
+        }
+        p.append(el('div', 'sep'))
+        const mg = el('button', null, '✎ Add / manage docs…')
+        mg.onclick = () => { close(); designDocsModal(epicRow) }
+        p.append(mg)
+      })
+    }
+    l1.append(db)
     const predB = el('button', 'tb', epicRow.predecessors.length ? `Pred: ${epicRow.predecessors.map((x) => x.token).join(', ')}` : '+ Predecessor')
     predB.style.padding = '1px 7px'; predB.title = 'An epic can depend on another epic'
     predB.onclick = (e) => predEditor(e.currentTarget, epicRow)
@@ -533,8 +564,6 @@ async function viewSheet() {
   l2.append(el('span', null, `${rows.filter((r) => r.level === 'feat').length} FEAT · ${rows.filter((r) => r.level === 'task').length} TASK · ${rows.filter((r) => r.level === 'subtask').length} SUBTASK`))
   l2.append(el('span', null, `${sheet.committed} committed`))
   if (epicRow?.start) l2.append(el('span', null, `${epicRow.start} → ${epicRow.end}`))
-  const crit = rows.filter((r) => r.critical).length
-  if (crit) l2.append(el('span', 'critmark', `${crit} on critical path`))
   const late = rows.filter((r) => r.overdue)
   if (late.length) {
     const w = el('span', 'late-pill', `⚠ ${late.length} overdue`)
@@ -559,7 +588,7 @@ async function viewSheet() {
   const BUILTIN = ['summary', 'description', 'priority', 'kpi_alignment', 'owner', 'links', 'labels']
   // Any column added in the admin dashboard shows up here automatically.
   const custom = (S.boot.fields ?? []).filter((f) => !BUILTIN.includes(f.key) && !f.hidden)
-  const cols = ['#', 'Summary', 'Key', 'Stage', 'Predecessors', 'Dur', 'Start', 'End', 'Slack',
+  const cols = ['#', 'Summary', 'Key', 'Stage', 'Predecessors', 'Dur', 'Start', 'End',
     'Priority', 'KPI', 'Owner', '🔗', 'Labels', ...custom.map((f) => f.label), '⇧', '']
   const thead = el('thead'); const htr = el('tr')
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
@@ -666,9 +695,9 @@ function rowTr(r, rows, custom = []) {
     endTd.append(w)
   } else if (r.end) endBtn.title = 'Computed from start + duration. Click to set an end date instead.'
   tr.append(endTd)
-  const sl = el('td', 'dur')
-  if (r.slack != null) { sl.textContent = `${r.slack}d`; if (r.critical) { sl.className = 'dur critmark'; sl.title = 'On the critical path' } }
-  tr.append(sl)
+  // Slack column removed by request — float reads on the Gantt, where it
+  // belongs; critical-path rows keep a red end date here.
+  if (r.critical) { endTd.classList.add('critmark'); endTd.title = 'On the critical path' }
 
   const pv = r.values?.priority?.value
   const pt = el('td'); const pbtn = el('button', 'chip' + (pv ? '' : ' blank'), pv ? `${PRI_ICON[pv]} ${pv}` : '—')
@@ -1174,7 +1203,7 @@ function rowMenu(anchor, r, rows) {
     for (const childLevel of (S.boot.allowedChildren?.[r.level] ?? [])) {
       add(`+ Add ${childLevel.toUpperCase()}`, () => addRow(childLevel, r.id))
     }
-    add('Add link', () => linksModal(r))
+    add(r.level === 'epic' ? '📄 Design docs' : 'Add link', () => r.level === 'epic' ? designDocsModal(r) : linksModal(r))
     add(r.committed === 1 ? 'Decommit' : r.committed === 0 ? 'Clear commit' : 'Commit', () => cycleCommit(r))
     add('Create follow-ups (testing + automation)', () => spawnFlow(r, [
       { id: 'testing', summary: `[Testing] ${r.summary}`, owner: r.values?.reviewer?.displayName ?? null },
@@ -1378,6 +1407,63 @@ function scheduleModal(r, focus) {
       await refresh()
     }
     a.append(c, pv, y); m.append(a)
+  })
+}
+
+/**
+ * The epic's design documents — plural on purpose. Stored as links of type
+ * "design" on the epic row, so they are one list with one source of truth:
+ * the same links the close gate reads (§7.4).
+ */
+function designDocsModal(r) {
+  modal((m, close) => {
+    const render = async () => {
+      m.innerHTML = ''
+      const fresh = (await api(`/api/sheets/${r.sheetId}/rows`)).rows.find((x) => x.id === r.id) ?? r
+      const docs = (fresh.values?.links ?? []).filter((l) => l.type === 'design')
+      m.append(el('h3', null, 'Design docs'))
+      m.append(el('div', 'step', `${rowName(r)} — every doc that defines this epic, in one place.`))
+      if (docs.length) {
+        const t = el('table', 'list')
+        t.innerHTML = '<thead><tr><th>Title</th><th>URL</th><th></th></tr></thead><tbody></tbody>'
+        for (const d of docs) {
+          const tr = el('tr')
+          tr.append(el('td', null, d.title || '—'))
+          const u = el('td'); const a = el('a', null, d.url.length > 46 ? d.url.slice(0, 46) + '…' : d.url)
+          a.href = d.url; a.target = '_blank'; a.rel = 'noreferrer noopener'; u.append(a); tr.append(u)
+          const x = el('td'); const rm = el('button', 'tb', '✕'); rm.style.padding = '0 6px'
+          rm.onclick = async () => {
+            await guard(() => api(`/api/rows/${r.id}/links`, { method: 'DELETE', body: { url: d.url } }), 'Doc removed')
+            render(); refresh()
+          }
+          x.append(rm); tr.append(x)
+          t.querySelector('tbody').append(tr)
+        }
+        m.append(t)
+      } else {
+        m.append(el('div', 'note warn', 'No design docs yet. An epic without its design doc fails the close gate for a reason.'))
+      }
+      m.append(el('label', null, 'Add a doc'))
+      const title = el('input'); title.placeholder = 'Title, e.g. "Auth v2 — HLD"'
+      const url = el('input'); url.type = 'url'; url.placeholder = 'https://confluence…/display/…'
+      const row = el('div', 'inline'); title.style.flex = '0 0 180px'; url.style.flex = '1'
+      const add = el('button', 'tb', 'Add doc')
+      add.onclick = async () => {
+        if (!/^https?:\/\/\S+$/.test(url.value.trim())) return toast('Paste an http(s) URL.', 'err')
+        try {
+          await api(`/api/rows/${r.id}/links`, {
+            method: 'POST',
+            body: { type: 'design', url: url.value.trim(), title: title.value.trim() || undefined },
+          })
+          title.value = ''; url.value = ''
+          render(); refresh()
+        } catch (e) { toast(e.message, 'err') }
+      }
+      row.append(title, url, add); m.append(row)
+      const a0 = el('div', 'acts'); const c0 = el('button', 'tb', 'Close'); c0.onclick = close; a0.append(c0); m.append(a0)
+      normalizeDialog(m, close)
+    }
+    render()
   })
 }
 
@@ -2054,7 +2140,7 @@ async function viewGantt() {
   const left = el('div'); left.id = 'gleft'
   const right = el('div'); right.id = 'gright'
   const lh = el('div', 'grow head')
-  for (const [w, t] of [[30, '#'], [168, 'Summary'], [52, 'Pred'], [38, 'Dur'], [42, 'Slack']]) {
+  for (const [w, t] of [[30, '#'], [186, 'Summary'], [56, 'Pred'], [40, 'Dur']]) {
     const c = el('div', 'gcell', t); c.style.cssText = `width:${w}px;flex:none`; lh.append(c)
   }
   left.append(lh)
@@ -2062,7 +2148,7 @@ async function viewGantt() {
     const r = el('div', 'grow')
     const cell = (w, txt, cls) => { const c = el('div', 'gcell' + (cls ? ' ' + cls : ''), txt); c.style.cssText = `width:${w}px;flex:none`; return c }
     r.append(cell(30, String(b.serial ?? ''), 'mono'))
-    const sm = el('div', 'gcell'); sm.style.cssText = 'width:168px;flex:none'
+    const sm = el('div', 'gcell'); sm.style.cssText = 'width:186px;flex:none'
     const dot = el('span', 'bar-dot'); dot.style.cssText = `background:${barColorFor(b)};margin-right:5px`
     sm.append(dot)
     let d = 0
@@ -2070,15 +2156,12 @@ async function viewGantt() {
     const mark = b.level === 'epic' ? '◆ ' : b.level === 'feat' ? '▸ ' : '↳ '
     sm.append(el('span', null, '  '.repeat(d) + mark + (b.spawnTemplate ? '⤷' : '') + b.summary))
     sm.title = rowName(b); r.append(sm)
-    const pc = cell(52, b.predecessors.map((p) => p.token + (p.type === 'FS' ? '' : p.type)).join(','), 'mono')
+    const pc = cell(56, b.predecessors.map((p) => p.token + (p.type === 'FS' ? '' : p.type)).join(','), 'mono')
     pc.style.cursor = 'pointer'; pc.title = 'Edit predecessors'
     pc.onclick = (e) => predEditor(e.currentTarget, b)
     r.append(pc)
-    const dc = cell(38, b.duration != null ? b.duration + 'd' : '', 'mono')
+    const dc = cell(40, b.duration != null ? b.duration + 'd' : '', 'mono')
     dc.style.cursor = 'pointer'; dc.onclick = () => scheduleModal(b); r.append(dc)
-    const sl = cell(42, b.slack != null ? b.slack + 'd' : '', 'mono')
-    if (b.critical) sl.classList.add('critmark')
-    r.append(sl)
     r.onclick = (e) => { if (e.target === r) rowMenu(r, b, bars) }
     left.append(r)
   }
@@ -2267,7 +2350,6 @@ async function viewGit() {
     }
     trow.append(tin, tbtn); body.append(trow)
   }
-  if (!S.admin) body.append(el('div', 'note warn', 'Token and repo changes need the admin sign-in; parsing results are visible to everyone.'))
 
   H('Repositories', 'Commits are parsed from the default branch. A commit whose subject mentions an issue key (e.g. PROJ-461) is attached to that row as a link, and — since landing on the default branch means merged — the row advances to Done. Blocked rows are never auto-advanced, finished rows are never touched, and follow-up tickets are never auto-spawned from a merge: that prompt is for a human. When Jira is connected the same advance is queued as a Jira transition.')
   const tbl = el('table', 'list')

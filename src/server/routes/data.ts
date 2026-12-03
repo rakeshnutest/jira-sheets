@@ -809,7 +809,10 @@ export function registerData(app: FastifyInstance) {
         }
       }
 
-      const name = view ? `${view}-board` : scope === 'workbook' ? 'workbook' : sheets[0]!.name.replace(/\W+/g, '-').toLowerCase()
+      const name = view === 'board' ? 'kanban-board'
+        : view ? `${view}-board`
+        : scope === 'workbook' ? 'workbook'
+        : sheets[0]!.name.replace(/\W+/g, '-').toLowerCase()
       const send = (body: string, type: string, ext: string) =>
         reply.header('content-type', type)
           .header('content-disposition', `attachment; filename="chia-${name}.${ext}"`)

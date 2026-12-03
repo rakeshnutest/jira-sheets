@@ -1755,16 +1755,43 @@ function exportTarget() {
   return { qs: { sheetId: String(S.sheetId) }, what: `this epic — ${sheet?.name ?? ''}` }
 }
 
+/**
+ * Download by fetch + blob + <a download>, never by navigation. Navigation
+ * downloads are silent and, in some browsers and automation contexts, land
+ * under anonymous GUID names — which reads exactly like a fake download.
+ * This way the file keeps its real name and the toast confirms name + size.
+ */
+async function downloadExport(fmt, qs, what) {
+  toast(`Preparing ${fmt.toUpperCase()} of ${what}…`, 'warn', 15000)
+  try {
+    const res = await fetch('/api/export?' + new URLSearchParams({ format: fmt, ...qs }))
+    if (!res.ok) {
+      const j = await res.json().catch(() => null)
+      throw new Error(j?.error?.message ?? `Export failed (${res.status})`)
+    }
+    const blob = await res.blob()
+    const cd = res.headers.get('content-disposition') ?? ''
+    const fname = /filename="([^"]+)"/.exec(cd)?.[1] ?? `chia-export.${fmt}`
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = fname
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+    toast(`Downloaded ${fname} — ${(blob.size / 1024).toFixed(1)} KB. Check your browser's Downloads folder.`, 'ok', 7000)
+  } catch (err) {
+    toast(String(err.message ?? err), 'err', 8000)
+  }
+}
+
 function exportMenu(e) {
   const t = exportTarget()
   popover(e.currentTarget, (p, close) => {
     p.append(el('div', 'hd', `Export ${t.what}`))
     for (const [fmt, label] of [['csv', 'CSV'], ['tsv', 'TSV'], ['json', 'JSON'], ['md', 'Markdown'], ['html', 'HTML (printable)']]) {
       const b = el('button', null, label)
-      b.onclick = () => {
-        close()
-        location.href = '/api/export?' + new URLSearchParams({ format: fmt, ...t.qs })
-      }
+      b.onclick = () => { close(); downloadExport(fmt, t.qs, t.what) }
       p.append(b)
     }
   })

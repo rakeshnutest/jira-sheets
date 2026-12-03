@@ -11,7 +11,8 @@ import { verifyCandidate, errDetail } from './jira/client.ts'
 import { hashPassword } from './crypto/envelope.ts'
 import { registerHealth } from './routes/health.ts'
 import { registerSetup, adminConfigured, putSetting } from './routes/setup.ts'
-import { registerAdmin } from './routes/admin.ts'
+import { registerAdmin, requireAdmin } from './routes/admin.ts'
+import { registerGit, startGitScheduler } from './routes/git.ts'
 import { registerStatic } from './routes/static.ts'
 import { registerDemo } from './routes/demo.ts'
 import { registerData } from './routes/data.ts'
@@ -84,6 +85,7 @@ export async function build() {
   registerData(app)
   registerMutate(app)
   registerAdmin(app)
+  registerGit(app, requireAdmin)
   registerStatic(app)
 
   return app
@@ -118,6 +120,8 @@ async function main() {
   } else if (todo > 0) {
     log.warn(`${todo} Jira ids are still unresolved — run \`npm run jira:doctor\` or use the admin dashboard`)
   }
+
+  startGitScheduler()
 
   const shutdown = async (sig: string) => {
     log.info('shutting down', { signal: sig })

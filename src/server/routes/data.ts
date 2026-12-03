@@ -337,10 +337,12 @@ export function registerData(app: FastifyInstance) {
       `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='links'`, rowId,
     )
     const parsed = links?.value ? (JSON.parse(links.value) as Array<{ type: string }>) : []
-    const hasGerrit = parsed.some((l) => l.type === 'gerrit')
+    // Merged commits and PRs count as code evidence alongside Gerrit —
+    // the git parser attaches them automatically on merge (§7.4).
+    const hasCode = parsed.some((l) => ['gerrit', 'commit', 'pr'].includes(l.type))
     const hasDesign = parsed.some((l) => l.type === 'design')
     const rules = [
-      { id: 'code', label: 'Gerrit change', ok: hasGerrit },
+      { id: 'code', label: 'Code change (Gerrit / commit / PR)', ok: hasCode },
       { id: 'design', label: 'Design doc', ok: hasDesign },
     ]
     // require_any — one of them is enough

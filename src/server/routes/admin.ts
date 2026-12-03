@@ -48,7 +48,7 @@ function isAdmin(req: FastifyRequest): boolean {
 }
 
 /** Server-side guard on every admin route — a hidden button is never the control. */
-async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
+export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
   if (!isAdmin(req)) {
     return reply.code(401).send({ error: { code: 'admin_required', message: 'Admin sign-in required' } })
   }

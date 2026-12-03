@@ -634,6 +634,18 @@ export function registerMutate(app: FastifyInstance) {
     return { ok: true, simulated: true, created, updated, total: rows.length }
   })
 
+  /** Pull from Jira. Demo mode has no Jira, and says so rather than pretending. */
+  app.post<{ Body: { sheetId?: number } }>('/api/pull/apply', async (req) => {
+    if (isDemo()) {
+      return {
+        ok: true, pulled: 0, demo: true,
+        note: 'Demo mode: there is no Jira instance to pull from. When connected, this refreshes stages, dates, comments and labels from Jira — never overwriting your unpushed edits (§10.2).',
+      }
+    }
+    void req
+    return { ok: false, pulled: 0, note: 'The Jira pull path lands in M12 (§10.2). Nothing was fetched.' }
+  })
+
   /* ---------------- exports (§9) ---------------- */
 
   app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string } }>(

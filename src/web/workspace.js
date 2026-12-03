@@ -404,7 +404,7 @@ function renderRail() {
     box.append(wrap)
   }
   const foot = $('#navfoot'); foot.innerHTML = ''
-  for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['gantt', '▭', 'Gantt'], ['admin', '🛡', 'Admin dashboard']]) {
+  for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['gantt', '▭', 'Gantt'], ['git', '⎇', 'Git dashboard'], ['admin', '🛡', 'Admin dashboard']]) {
     const b = el('button', 'navbtn' + (S.view === id ? ' active' : ''))
     b.append(el('span', 'ic', ic), el('span', null, label))
     b.onclick = () => go(id)
@@ -452,6 +452,7 @@ async function go(view) {
     else if (view === 'commit') await viewCommit()
     else if (view === 'kanban') await viewKanban()
     else if (view === 'gantt') await viewGantt()
+    else if (view === 'git') await viewGit()
     else if (view === 'admin') await viewAdmin()
   } catch (e) {
     // Surface the stack: a bare message in the view tells neither the user nor
@@ -494,7 +495,7 @@ async function viewSheet() {
 
   topbar([
     sheet.name, { el: el('span', 'ekey', sheet.epic_issue_key ?? 'not in Jira') }, 'spacer',
-    { label: `⇧ Push${sheet.dirty ? ' ' + sheet.dirty : ''}`, primary: true, onClick: () => pushDialog({ sheetId: S.sheetId, label: sheet.name }) },
+    ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
     { label: '⊞ Kanban', onClick: () => { S.boardScope = 'sheet'; go('kanban') } },
     { label: '▭ Gantt', onClick: () => { S.ganttScope = 'sheet'; go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.sheetId }) },
@@ -1143,7 +1144,8 @@ function rowMenu(anchor, r, rows) {
       { id: 'automation', summary: `[Automation] ${r.summary}`, owner: r.values?.reviewer?.displayName ?? null },
     ]), { disabled: r.level === 'epic' })
     p.append(el('div', 'sep'))
-    add(`⇧ Push${r.dirty ? ` (${r.dirty} pending)` : ''}`, () => pushDialog({ rowId: r.id, label: rowName(r) }))
+    add(`⇧ Push to Jira${r.dirty ? ` (${r.dirty} pending)` : ''}`, () => pushDialog({ rowId: r.id, label: rowName(r) }))
+    add('⇣ Pull from Jira', () => pullDialog({ sheetId: r.sheetId, label: rowName(r) }))
     add('Delete row…', () => {
       const kids = rows.filter((x) => x.parentId === r.id).length
       modal((m, c) => {
@@ -1523,7 +1525,36 @@ function standupModal(sheet, rows, scopeLabel) {
   })
 }
 
-/* ---------- push ---------- */
+/* ---------- push / pull ---------- */
+function pullDialog(target) {
+  modal((m, close) => {
+    m.append(el('h3', null, 'Pull from Jira'))
+    m.append(el('div', 'step', target.label))
+    m.append(el('div', 'note warn', S.boot.demo
+      ? 'Demo mode: there is no Jira instance to pull from. When connected, this refreshes stages, dates, comments and labels from Jira — your unpushed edits are never overwritten.'
+      : 'Refreshes this scope from Jira. Unpushed local edits are kept; conflicts go to the merge view.'))
+    const a = el('div', 'acts')
+    const c = el('button', 'tb', 'Cancel'); c.onclick = close
+    const y = el('button', 'tb primary', 'Pull from Jira')
+    y.onclick = async () => {
+      close()
+      const res = await guard(() => api('/api/pull/apply', { method: 'POST', body: target.sheetId ? { sheetId: target.sheetId } : {} }), null)
+      toast(res.note ?? `Pulled ${res.pulled} rows.`, res.pulled ? 'ok' : 'warn', 6500)
+      await refresh()
+    }
+    a.append(c, y); m.append(a)
+  })
+}
+
+/** The standard pair, appended to every view's toolbar. */
+function jiraButtons(scope) {
+  return [
+    { label: '⇣ Pull from Jira', title: 'Refresh this view from Jira', onClick: () => pullDialog(scope) },
+    { label: `⇧ Push to Jira${scope.dirty ? ' (' + scope.dirty + ')' : ''}`, primary: true,
+      title: 'Send pending local changes to Jira', onClick: () => pushDialog(scope) },
+  ]
+}
+
 function pushDialog(target) {
   modal((m, close) => {
     m.append(el('h3', null, 'Push to Jira'))
@@ -1535,7 +1566,7 @@ function pushDialog(target) {
     m.append(note)
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
-    const y = el('button', 'tb primary', S.boot.demo ? 'Simulate push' : 'Try push')
+    const y = el('button', 'tb primary', S.boot.demo ? 'Simulate push' : 'Push to Jira')
     y.onclick = async () => {
       close()
       const res = await guard(() => api('/api/push/apply', { method: 'POST', body: target.rowId ? { rowId: target.rowId } : { sheetId: target.sheetId } }), null)
@@ -1581,6 +1612,7 @@ async function viewCommit() {
   if (S.filters.kpis.size) qs.set('kpis', [...S.filters.kpis].join(','))
   const d = await api('/api/commit-board?' + qs)
   topbar(['◫ Commit board', { el: el('span', 'ekey', S.boot.workbook.projectKey) }, 'spacer',
+    ...jiraButtons({ label: 'Commit board — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { scope: 'workbook' }) }])
   filterBar(d.shown, d.total, ['labels', 'owners', 'kpis'])
 
@@ -1728,6 +1760,9 @@ async function viewKanban() {
         S.boardScope === 'sheet' ? S.boot.sheets.find((x) => x.id === S.sheetId) : null,
         boardRows,
         S.boardScope === 'sheet' ? sheetName : 'all epics') },
+    ...jiraButtons(S.boardScope === 'sheet'
+      ? { sheetId: S.sheetId, label: `Kanban — ${sheetName}` }
+      : { label: 'Kanban — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e, S.boardScope === 'sheet' ? { sheetId: S.sheetId, scope: 'sheet' } : { scope: 'workbook' }) }])
   filterBar(d.shown, d.total, ['labels', 'owners'])
   const bar = $('#subbar')
@@ -1779,6 +1814,9 @@ async function viewGantt() {
       title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
       onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt') } },
     { label: '⟳ Recompute', onClick: async () => { const r = await api('/api/schedule/recompute', { method: 'POST' }); toast(`Recomputed ${r.updated} rows · ${r.criticalPath.length} critical`); go('gantt') } },
+    ...jiraButtons(S.ganttScope === 'sheet'
+      ? { sheetId: S.sheetId, label: `Gantt — ${sheetName}` }
+      : { label: 'Gantt — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e, { sheetId: S.ganttScope === 'sheet' ? S.sheetId : undefined, scope: S.ganttScope === 'global' ? 'workbook' : 'sheet' }) }])
 
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
@@ -2000,6 +2038,139 @@ async function viewGantt() {
   }
   legend.append(el('span', null, '· hollow = derived · faded = not committed · ⚠ red = past its end date · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
   lg.append(legend); $('#view').append(lg)
+}
+
+/* ======================= GIT (⎇) ======================= */
+async function viewGit() {
+  try { S.admin = (await api('/api/admin/session')).admin } catch { S.admin = false }
+  const st = await api('/api/git/status')
+  topbar(['⎇ Git dashboard',
+    { el: el('span', 'ekey', st.tokenConfigured ? `token: ${st.ghLogin}` : 'no token yet') },
+    'spacer',
+    S.admin ? null : { label: 'Admin sign in', primary: true, onClick: adminLogin },
+  ].filter(Boolean))
+
+  const body = el('div', 'admbody'); body.style.maxWidth = '960px'
+  const H = (t, hint) => { body.append(el('h3', null, t)); if (hint) body.append(el('p', 'hint', hint)) }
+
+  H('GitHub token', 'One token reads every repo here. Verified against api.github.com before it is saved, encrypted at rest like the Jira PAT, and never readable back.')
+  if (st.tokenConfigured) {
+    body.append(el('div', 'note ok', `Connected as ${st.ghLogin} · fingerprint ${st.fingerprint} · verified ${new Date(st.verifiedAt).toLocaleString()}`))
+  }
+  const trow = el('div', 'inline')
+  const tin = el('input'); tin.type = 'password'; tin.placeholder = st.tokenConfigured ? 'Paste a new token to rotate' : 'ghp_… or a fine-grained token'
+  tin.style.minWidth = '320px'
+  const tbtn = el('button', 'tb primary', st.tokenConfigured ? 'Verify & rotate' : 'Verify & save')
+  tbtn.onclick = async () => {
+    if (!tin.value.trim()) return toast('Paste a token first.', 'err')
+    await guard(() => api('/api/git/token', { method: 'PUT', body: { token: tin.value.trim() } }),
+      (r) => `Token verified — ${r.ghLogin}`)
+    viewGit()
+  }
+  trow.append(tin, tbtn); body.append(trow)
+  if (!S.admin) body.append(el('div', 'note warn', 'Token and repo changes need the admin sign-in; parsing results are visible to everyone.'))
+
+  H('Repositories', 'Commits are parsed from the default branch. A commit whose subject mentions an issue key (e.g. PROJ-461) is attached to that row as a link, and — since landing on the default branch means merged — the row advances to Done. Blocked rows are never auto-advanced, finished rows are never touched, and follow-up tickets are never auto-spawned from a merge: that prompt is for a human. When Jira is connected the same advance is queued as a Jira transition.')
+  const tbl = el('table', 'list')
+  tbl.innerHTML = '<thead><tr><th>Repo</th><th>Schedule</th><th>Last parse</th><th>Commits</th><th>Matched</th><th></th><th></th></tr></thead><tbody></tbody>'
+  for (const r of st.repos) {
+    const tr = el('tr')
+    const a = el('a', null, `${r.owner}/${r.name}`)
+    a.href = `https://github.com/${r.owner}/${r.name}`; a.target = '_blank'; a.rel = 'noreferrer'
+    const c1 = el('td'); c1.append(a); tr.append(c1)
+    const sel = el('select')
+    for (const [v, label] of [['', 'on demand'], ['15', 'every 15 min'], ['60', 'hourly'], ['360', 'every 6 h'], ['1440', 'daily']]) {
+      const o = el('option', null, label); o.value = v
+      if (String(r.parse_interval_min ?? '') === v) o.selected = true
+      sel.append(o)
+    }
+    sel.onchange = async () => {
+      await guard(() => api(`/api/git/repos/${r.id}`, { method: 'PATCH', body: { intervalMin: sel.value ? Number(sel.value) : null } }),
+        sel.value ? `Scheduled every ${sel.options[sel.selectedIndex].text.replace('every ', '')}` : 'On demand only')
+    }
+    const c2 = el('td'); c2.append(sel); tr.append(c2)
+    const lastTd = el('td', 'mono', r.last_parsed_at ? new Date(r.last_parsed_at).toLocaleString() : 'never')
+    if (r.last_status === 'error') { lastTd.append(el('div', 'late', 'error')); lastTd.title = r.last_error ?? '' }
+    tr.append(lastTd)
+    tr.append(el('td', 'mono', String(r.commit_count)), el('td', 'mono', String(r.matched_count)))
+    const pTd = el('td'); const pb = el('button', 'tb', '⟳ Parse now')
+    pb.onclick = async () => {
+      pb.disabled = true; pb.textContent = 'Parsing…'
+      try {
+        const res = await api(`/api/git/repos/${r.id}/parse`, { method: 'POST' })
+        const adv = res.advanced?.length ? ` · ${res.advanced.join(', ')} → Done` : ''
+        const held = res.held?.length ? ` · ${res.held.join(', ')} merged but blocked — left for you` : ''
+        toast(`${r.owner}/${r.name}: ${res.fetched} new commits · ${res.linked} linked${adv}${held}`, 'ok', 8000)
+      } catch (e) { toast(e.message, 'err', 7000) }
+      viewGit()
+    }
+    pTd.append(pb); tr.append(pTd)
+    const dTd = el('td'); const db = el('button', 'tb', '✕'); db.style.padding = '0 7px'
+    db.title = 'Remove repo (parsed commits are removed too)'
+    db.onclick = async () => { await guard(() => api(`/api/git/repos/${r.id}`, { method: 'DELETE' }), 'Repo removed'); viewGit() }
+    dTd.append(db); tr.append(dTd)
+    tbl.querySelector('tbody').append(tr)
+  }
+  if (!st.repos.length) tbl.querySelector('tbody').append(el('tr')).appendChild(el('td', null, 'No repos yet.'))
+  body.append(tbl)
+  const arow = el('div', 'inline')
+  const rin = el('input'); rin.placeholder = 'owner/name or https://github.com/owner/name'; rin.style.minWidth = '320px'
+  const schedSel = el('select')
+  for (const [v, label] of [['', 'on demand'], ['15', 'every 15 min'], ['60', 'hourly'], ['360', 'every 6 h'], ['1440', 'daily']]) {
+    const o = el('option', null, label); o.value = v; schedSel.append(o)
+  }
+  const ab = el('button', 'tb primary', '+ Add repo')
+  const addRepo = async () => {
+    if (!rin.value.trim()) return
+    await guard(() => api('/api/git/repos', { method: 'POST', body: { repo: rin.value.trim(), intervalMin: schedSel.value ? Number(schedSel.value) : null } }),
+      (r) => `Added ${r.owner}/${r.name} (${r.defaultBranch})`)
+    rin.value = ''
+    viewGit()
+  }
+  rin.onkeydown = (e) => { if (e.key === 'Enter') addRepo() }
+  ab.onclick = addRepo
+  arow.append(rin, schedSel, ab); body.append(arow)
+
+  if (S.boot.demo && S.admin) {
+    H('Try it (demo)', 'Feeds a fabricated merged commit through the real parser. Use a visible key, e.g. "PROJ-611 wire usage ingest" — watch the row turn Done and gain a 🔗.')
+    const srow = el('div', 'inline')
+    const sin = el('input'); sin.placeholder = 'PROJ-611 wire usage ingest into billing'; sin.style.minWidth = '340px'
+    const sb = el('button', 'tb primary', 'Simulate merged commit')
+    const simulate = async () => {
+      if (!sin.value.trim()) return
+      const res = await guard(() => api('/api/git/simulate', { method: 'POST', body: { message: sin.value.trim() } }), null)
+      const adv = res.advanced?.length ? ` · ${res.advanced.join(', ')} → Done` : ''
+      const held = res.held?.length ? ` · ${res.held.join(', ')} blocked, not advanced` : ''
+      toast(`Commit ${res.sha} parsed · ${res.linked} linked${adv}${held}`, 'ok', 8000)
+      sin.value = ''
+      viewGit()
+    }
+    sin.onkeydown = (e) => { if (e.key === 'Enter') simulate() }
+    sb.onclick = simulate
+    srow.append(sin, sb); body.append(srow)
+  }
+
+  const commits = (await api('/api/git/commits')).commits
+  H('Recent commits', 'Latest 100 across all repos. Rows with a key chip were linked automatically.')
+  const ct = el('table', 'list')
+  ct.innerHTML = '<thead><tr><th>Commit</th><th>Author</th><th>When</th><th>Issue keys</th></tr></thead><tbody></tbody>'
+  for (const c of commits.slice(0, 30)) {
+    const tr = el('tr')
+    const m = el('td'); const ca = el('a', null, c.message.slice(0, 64)); ca.href = c.url; ca.target = '_blank'; ca.rel = 'noreferrer'
+    m.append(el('span', 'key', c.sha.slice(0, 7) + ' '), ca); tr.append(m)
+    tr.append(el('td', null, c.author ?? '—'))
+    tr.append(el('td', 'mono', c.committed_at ? new Date(c.committed_at).toLocaleDateString() : '—'))
+    const kt = el('td')
+    for (const k of JSON.parse(c.issue_keys)) kt.append(el('span', 'chip upd', k))
+    if (kt.children.length === 0) kt.append(el('span', 'chip blank', '—'))
+    tr.append(kt)
+    ct.querySelector('tbody').append(tr)
+  }
+  body.append(commits.length ? ct : el('div', 'note warn', 'No commits parsed yet — add a repo and press Parse now.'))
+
+  const host = el('div'); host.style.cssText = 'overflow:auto;height:100%'
+  host.append(body)
+  $('#view').innerHTML = ''; $('#view').append(host)
 }
 
 /* ======================= ADMIN ======================= */

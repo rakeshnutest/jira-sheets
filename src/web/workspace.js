@@ -30,6 +30,7 @@ const S = {
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
   epicSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
+  storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
@@ -1911,11 +1912,26 @@ async function viewKanban(opts = {}) {
 async function execStoryStrip() {
   const d = await api('/api/story').catch(() => null)
   if (!d) return null
-  const wrap = el('div', 'topitems')
+  const wrap = el('div', 'topitems' + (S.storyCollapsed ? ' collapsed' : ''))
   const head = el('div', 'ti-head')
+  const tw = el('button', 'ti-twist', S.storyCollapsed ? '▸' : '▾')
+  tw.title = S.storyCollapsed ? 'Expand Top items' : 'Collapse Top items'
+  head.append(tw)
   head.append(el('span', 'ti-title', '📌 Top items'))
   head.append(el('span', 'ti-count', `${d.items.length}/${d.max}`))
+  // Collapsed, the first line stays readable — the headline survives.
+  if (S.storyCollapsed && d.items.length) {
+    head.append(el('span', 'ti-peek', d.items[0].text))
+  }
+  const toggle = () => {
+    S.storyCollapsed = !S.storyCollapsed
+    localStorage.setItem('storyCollapsed', S.storyCollapsed ? '1' : '0')
+    go(S.view)
+  }
+  tw.onclick = toggle
+  head.onclick = (e) => { if (e.target === head || e.target.classList.contains('ti-title') || e.target.classList.contains('ti-peek')) toggle() }
   wrap.append(head)
+  if (S.storyCollapsed) return wrap
 
   const list = el('div', 'ti-story')
   const editLine = (node, item) => {
@@ -2232,17 +2248,25 @@ async function viewGit() {
     body.append(el('div', `note ${kind}`,
       st.lastError ? `${st.lastError} (was ${st.ghLogin}, fingerprint ${st.fingerprint})` : bits.join(' · ')))
   }
-  const trow = el('div', 'inline')
-  const tin = el('input'); tin.type = 'password'; tin.placeholder = st.tokenConfigured ? 'Paste a new token to rotate' : 'ghp_… or a fine-grained token'
-  tin.style.minWidth = '320px'
-  const tbtn = el('button', 'tb primary', st.tokenConfigured ? 'Verify & rotate' : 'Verify & save')
-  tbtn.onclick = async () => {
-    if (!tin.value.trim()) return toast('Paste a token first.', 'err')
-    await guard(() => api('/api/git/token', { method: 'PUT', body: { token: tin.value.trim() } }),
-      (r) => `Token verified — ${r.ghLogin}`)
-    viewGit()
+  // The token is entered at setup and never asked for again while healthy.
+  // The field exists on this page ONLY when there is no token, it has died
+  // (401 during parsing), or it is inside the renewal window.
+  const needsToken = !st.tokenConfigured || !!st.lastError
+    || (st.daysToExpiry != null && st.daysToExpiry < 14)
+  if (needsToken) {
+    const trow = el('div', 'inline')
+    const tin = el('input'); tin.type = 'password'
+    tin.placeholder = st.tokenConfigured ? 'Paste the replacement token' : 'ghp_… or a fine-grained token'
+    tin.style.minWidth = '320px'
+    const tbtn = el('button', 'tb primary', st.tokenConfigured ? 'Verify & replace' : 'Verify & save')
+    tbtn.onclick = async () => {
+      if (!tin.value.trim()) return toast('Paste a token first.', 'err')
+      await guard(() => api('/api/git/token', { method: 'PUT', body: { token: tin.value.trim() } }),
+        (r) => `Token verified — ${r.ghLogin}`)
+      viewGit()
+    }
+    trow.append(tin, tbtn); body.append(trow)
   }
-  trow.append(tin, tbtn); body.append(trow)
   if (!S.admin) body.append(el('div', 'note warn', 'Token and repo changes need the admin sign-in; parsing results are visible to everyone.'))
 
   H('Repositories', 'Commits are parsed from the default branch. A commit whose subject mentions an issue key (e.g. PROJ-461) is attached to that row as a link, and — since landing on the default branch means merged — the row advances to Done. Blocked rows are never auto-advanced, finished rows are never touched, and follow-up tickets are never auto-spawned from a merge: that prompt is for a human. When Jira is connected the same advance is queued as a Jira transition.')

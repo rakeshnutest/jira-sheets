@@ -70,7 +70,12 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   border-radius:6px;font-size:12px;line-height:1;color:var(--fg-mute);background:var(--bg)}
 #railtoggle:hover{background:var(--accent);color:var(--accent-fg);border-color:transparent}
 #rail{transition:width .15s ease}
-#rail header{padding:11px 13px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;gap:8px}
+#brand{display:flex;align-items:center;gap:8px;padding:12px 13px 10px;border-bottom:1px solid var(--border-soft)}
+#brand svg{width:20px;height:20px;flex:none}
+#brand .name{font-size:15px;font-weight:700;letter-spacing:-0.02em}
+#brand .tag{font-size:10px;color:var(--fg-faint);margin-left:auto;text-transform:uppercase;letter-spacing:.05em}
+#rail.collapsed #brand .name,#rail.collapsed #brand .tag{display:none}
+#rail header{padding:9px 13px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;gap:8px}
 #rail header .wb{font-weight:600;font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #rail header .pk{font:11px var(--mono);color:var(--fg-mute)}
 .railsec{padding:9px 13px 4px;font-size:10px;letter-spacing:.07em;text-transform:uppercase;
@@ -245,7 +250,12 @@ td.dur{text-align:right;font:11px var(--mono)}
 /* ===== top items strip (Kanban) ===== */
 .topitems{flex:none;margin:12px 13px 0;border:1px solid var(--border);border-radius:9px;
   background:var(--bg-sub);padding:9px 12px}
-.ti-head{display:flex;gap:8px;align-items:center}
+.ti-head{display:flex;gap:8px;align-items:center;cursor:default}
+.ti-twist{width:16px;color:var(--fg-mute);flex:none}
+.topitems.collapsed{padding:6px 12px}
+.topitems.collapsed .ti-head,.ti-title,.ti-peek{cursor:pointer}
+.ti-peek{font-size:12px;color:var(--fg-mute);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;min-width:0;flex:1;font-style:italic}
 .ti-title{font-weight:650;font-size:12.5px}
 .ti-count{font:11px var(--mono);color:var(--fg-mute)}
 .ti-head .tb{margin-left:auto}

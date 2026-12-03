@@ -404,7 +404,7 @@ function renderRail() {
     box.append(wrap)
   }
   const foot = $('#navfoot'); foot.innerHTML = ''
-  for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['gantt', '▭', 'Gantt'], ['git', '⎇', 'Git dashboard'], ['admin', '🛡', 'Admin dashboard']]) {
+  for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['pinned', '📌', 'Pinned board'], ['gantt', '▭', 'Gantt'], ['git', '⎇', 'Git dashboard'], ['admin', '🛡', 'Admin dashboard']]) {
     const b = el('button', 'navbtn' + (S.view === id ? ' active' : ''))
     b.append(el('span', 'ic', ic), el('span', null, label))
     b.onclick = () => go(id)
@@ -452,6 +452,7 @@ async function go(view) {
     if (view === 'sheet') await viewSheet()
     else if (view === 'commit') await viewCommit()
     else if (view === 'kanban') await viewKanban()
+    else if (view === 'pinned') await viewKanban({ pinned: true })
     else if (view === 'gantt') await viewGantt()
     else if (view === 'git') await viewGit()
     else if (view === 'admin') await viewAdmin()
@@ -1746,7 +1747,7 @@ function cardFor(r) {
   pin.onclick = async (e) => {
     e.stopPropagation()
     await guard(() => api(`/api/rows/${r.id}/pin`, { method: 'POST', body: { pinned: !r.pinned } }), null)
-    toast(r.pinned ? 'Unpinned' : 'Pinned to the top of its column')
+    toast(r.pinned ? (S.view === 'pinned' ? 'Unpinned — removed from this board' : 'Unpinned') : 'Pinned to the top of its column')
     go(S.view)
   }
   t.append(mn, pin)
@@ -1836,16 +1837,20 @@ function filterBar(shown, total, which) {
 }
 
 /* ======================= KANBAN ======================= */
-async function viewKanban() {
+async function viewKanban(opts = {}) {
+  const pinnedBoard = !!opts.pinned
   const qs = new URLSearchParams()
+  if (pinnedBoard) qs.set('pinned', '1')
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   const d = await api('/api/board?' + qs)
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
-  topbar(['⊞ Kanban',
-    { el: el('span', 'ekey', epicSelLabel() + ' · committed work only') },
+  topbar([pinnedBoard ? '📌 Pinned board' : '⊞ Kanban',
+    { el: el('span', 'ekey', pinnedBoard
+      ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked, commit state ignored`
+      : epicSelLabel() + ' · committed work only') },
     'spacer',
     epicFilterButton(),
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
@@ -1873,7 +1878,7 @@ async function viewKanban() {
   }
 
   $('#view').classList.add('boardhost')
-  const strip = await execStoryStrip()
+  const strip = pinnedBoard ? null : await execStoryStrip()
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')

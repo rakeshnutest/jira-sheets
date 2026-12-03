@@ -64,7 +64,7 @@ export function registerSetup(app: FastifyInstance) {
   )
 
   /** Persist only after a successful verify. */
-  app.post<{ Body: { baseUrl?: string; token?: string; authKind?: 'pat' | 'basic'; username?: string; projectKey?: string; email?: string } }>(
+  app.post<{ Body: { baseUrl?: string; token?: string; authKind?: 'pat' | 'basic'; username?: string; projectKey?: string; email?: string; component?: string; subcomponent?: string } }>(
     '/api/setup/jira',
     async (req, reply) => {
       const baseUrl = (req.body?.baseUrl ?? env.jiraUrl).trim()
@@ -87,6 +87,10 @@ export function registerSetup(app: FastifyInstance) {
         // Recorded for display and as the Basic-auth username if the instance
         // predates PATs. Never used as a credential on its own.
         if (req.body?.email) putSetting('jira_account_email', req.body.email.trim())
+        // Default Component / Sub-component: stamped onto every new epic, and
+        // inherited down from there (§5.7) unless a row overrides.
+        if (req.body?.component) putSetting('default_component', req.body.component.trim())
+        if (req.body?.subcomponent) putSetting('default_subcomponent', req.body.subcomponent.trim())
         return { ok: true, jiraName: me.name, jiraDisplayName: me.displayName, jiraVersion: info.version }
       } catch (e) {
         return reply.code(400).send({

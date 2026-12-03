@@ -621,6 +621,28 @@ export function registerMutate(app: FastifyInstance) {
         sheetId, name, req.body?.epicKey?.trim() || null,
         req.body?.epicKey ? 'synced' : 'local', now(), now(),
       )
+      // Stamp the configured Component / Sub-component on the epic row; every
+      // row beneath inherits it (§5.7) until it sets its own. The option is
+      // added to the column's list if it is not there yet, so a value set at
+      // connect-time can never be silently unpickable.
+      const epicId = get<{ id: number }>('SELECT id FROM row ORDER BY id DESC LIMIT 1')!.id
+      for (const [key, settingKey] of [['component', 'default_component'], ['subcomponent', 'default_subcomponent']] as const) {
+        const val = get<{ value: string | null }>('SELECT value FROM app_setting WHERE key=?', settingKey)?.value
+        if (!val) continue
+        const fd = get<{ id: number; config: string }>(
+          'SELECT id, config FROM field_def WHERE workbook_id=? AND key=?', wb.id, key,
+        )
+        if (!fd) continue
+        const optId = val.toLowerCase().replace(/\W+/g, '-')
+        const cfg = JSON.parse(fd.config || '{}') as { options?: Array<{ id: string; label: string }> }
+        cfg.options = cfg.options ?? []
+        if (!cfg.options.some((o) => o.id === optId)) {
+          cfg.options.push({ id: optId, label: val })
+          run('UPDATE field_def SET config=? WHERE id=?', JSON.stringify(cfg), fd.id)
+        }
+        run('INSERT INTO cell (row_id,field_id,value,dirty,updated_at) VALUES (?,?,?,0,?)',
+          epicId, fd.id, JSON.stringify({ id: optId, value: val }), now())
+      }
     })
     return { ok: true, sheetId }
   })

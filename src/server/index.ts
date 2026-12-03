@@ -101,6 +101,9 @@ async function main() {
   }
 
   await consumeBootstrap()
+  // Component defaults may arrive at boot (env/flag) like the tokens do.
+  if (env.componentBootstrap) putSetting('default_component', env.componentBootstrap)
+  if (env.subcomponentBootstrap) putSetting('default_subcomponent', env.subcomponentBootstrap)
   await bootstrapGitToken()
   seedAdminLogin()
 

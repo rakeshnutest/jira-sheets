@@ -1,4 +1,4 @@
-# Gantry
+# Chia
 
 *formerly JiraSheets — the service name, cookies and data directory keep the old id so existing installs upgrade in place*
 

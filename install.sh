@@ -7,7 +7,7 @@
 # rebuild, restart) and leaves secrets and data alone.
 set -Eeuo pipefail
 
-APP_NAME="Gantry"
+APP_NAME="Chia"
 MIN_NODE_MAJOR=22
 MIN_NODE_MINOR=5
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +21,8 @@ JIRA_URL="${JIRASHEETS_JIRA_URL:-}"
 JIRA_PAT="${JIRASHEETS_JIRA_PAT:-}"
 JIRA_EMAIL="${JIRASHEETS_JIRA_EMAIL:-}"
 GIT_TOKEN="${JIRASHEETS_GIT_TOKEN:-}"
+COMPONENT="${JIRASHEETS_COMPONENT:-}"
+SUBCOMPONENT="${JIRASHEETS_SUBCOMPONENT:-}"
 ADMIN_PASSWORD="${JIRASHEETS_ADMIN_PASSWORD:-}"
 KEK="${JIRASHEETS_KEK:-}"
 PROJECT_KEY=""
@@ -44,6 +46,8 @@ Options
   --jira-pat TOKEN         Jira Personal Access Token (consumed once, then encrypted)
   --jira-email ADDR        your Jira account email (recorded; used for Basic auth if needed)
   --git-token TOKEN        GitHub token for the Git dashboard (optional; encrypted, never shown)
+  --component NAME         default Jira Component — stamped on every new epic, inherited down
+  --subcomponent NAME      default Sub-component, same treatment
   --admin-password PW      gates the admin dashboard
   --kek KEY                32-byte base64 token-encryption key (generated if omitted)
   --project KEY            seeds schema discovery with a project
@@ -65,6 +69,8 @@ while [[ $# -gt 0 ]]; do
     --jira-pat) JIRA_PAT="${2:?}"; shift 2 ;;
     --jira-email) JIRA_EMAIL="${2:?}"; shift 2 ;;
     --git-token) GIT_TOKEN="${2:?}"; shift 2 ;;
+    --component) COMPONENT="${2:?}"; shift 2 ;;
+    --subcomponent) SUBCOMPONENT="${2:?}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:?}"; shift 2 ;;
     --kek) KEK="${2:?}"; shift 2 ;;
     --project) PROJECT_KEY="${2:?}"; shift 2 ;;
@@ -253,9 +259,40 @@ EOF
     fi
     ;;
   launchd)
-    warn "launchd" "plist not installed (needs your password) — starting in the background instead"
-    SERVICE="none"
+    # A user LaunchAgent needs no sudo and survives reboots: RunAtLoad brings
+    # the server back when the Mac does, KeepAlive restarts it if it dies.
+    # The DATA was always persistent (SQLite on disk) — this makes the
+    # *service* persistent too.
+    PLIST="$HOME/Library/LaunchAgents/com.jirasheets.app.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    # launchd gives agents a bare PATH, so the npm location is baked in
+    NPM_BIN="$(command -v npm)"
+    NODE_DIR="$(dirname "$NPM_BIN")"
+    cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.jirasheets.app</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string><string>-c</string>
+    <string>export PATH="$NODE_DIR:\$PATH"; cd $HERE &amp;&amp; set -a &amp;&amp; . ./.env &amp;&amp; set +a &amp;&amp; exec "$NPM_BIN" start</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$DATA_ABS/jirasheets.log</string>
+  <key>StandardErrorPath</key><string>$DATA_ABS/jirasheets.log</string>
+</dict></plist>
+PLISTEOF
+    launchctl bootout "gui/$(id -u)/com.jirasheets.app" 2>/dev/null || true
+    if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
+      ok "launchd" "com.jirasheets.app installed — starts at login/boot, restarts on crash"
+      SERVICE="launchd-done"
+    else
+      warn "launchd" "could not bootstrap the agent — starting in the background instead"
+      SERVICE="none"
+    fi
     ;;
+  launchd-done) ;;
   none) ;;
   *) die "service" "unknown mode '$SERVICE' (systemd|launchd|none)" ;;
 esac
@@ -319,6 +356,16 @@ if [[ "$H_JIRA" == "0" && $NON_INTERACTIVE -eq 0 ]]; then
     else
       echo "  Your Jira email    $JIRA_EMAIL"
     fi
+    if [[ -z "$COMPONENT" ]]; then
+      read -r -p "  Default Component  (Enter to skip): " COMPONENT
+    else
+      echo "  Default Component  $COMPONENT"
+    fi
+    if [[ -z "$SUBCOMPONENT" ]]; then
+      read -r -p "  Default Sub-component (Enter to skip): " SUBCOMPONENT
+    else
+      echo "  Default Sub-comp.  $SUBCOMPONENT"
+    fi
     if [[ -z "$JIRA_PAT" ]]; then
       read -rs -p "  Personal Access Token (hidden): " JIRA_PAT
       echo
@@ -338,8 +385,8 @@ fi
 if [[ -n "$JIRA_URL" && -n "$JIRA_PAT" && "$H_JIRA" == "0" ]]; then
   if curl -fsS --max-time 20 -X POST "http://localhost:$PORT/api/setup/jira" \
       -H 'content-type: application/json' \
-      -d "$(JIRA_URL="$JIRA_URL" JIRA_PAT="$JIRA_PAT" PROJECT_KEY="$PROJECT_KEY" JIRA_EMAIL="$JIRA_EMAIL" node -e '
-        process.stdout.write(JSON.stringify({baseUrl:process.env.JIRA_URL,token:process.env.JIRA_PAT,projectKey:process.env.PROJECT_KEY||undefined,email:process.env.JIRA_EMAIL||undefined}))')" \
+      -d "$(JIRA_URL="$JIRA_URL" JIRA_PAT="$JIRA_PAT" PROJECT_KEY="$PROJECT_KEY" JIRA_EMAIL="$JIRA_EMAIL" COMPONENT="$COMPONENT" SUBCOMPONENT="$SUBCOMPONENT" node -e '
+        process.stdout.write(JSON.stringify({baseUrl:process.env.JIRA_URL,token:process.env.JIRA_PAT,projectKey:process.env.PROJECT_KEY||undefined,email:process.env.JIRA_EMAIL||undefined,component:process.env.COMPONENT||undefined,subcomponent:process.env.SUBCOMPONENT||undefined}))')" \
       -o /tmp/js_setup.$$ 2>/dev/null; then
     ok "jira" "$(node -e 'const r=require("/tmp/js_setup.'"$$"'");console.log(`verified as ${r.jiraDisplayName} · Jira ${r.jiraVersion}`)' 2>/dev/null || echo configured)"
     H_JIRA=1

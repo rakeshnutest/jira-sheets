@@ -496,7 +496,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Kanban — committed only (§8.4). */
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; pinned?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -516,9 +516,13 @@ export function registerData(app: FastifyInstance) {
         wb.id,
       ).map(hydrate)
       if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
+      // The pinned board is the hand-picked set: pinned cards regardless of
+      // commit state — you pinned it because you want eyes on it.
+      const pinnedOnly = req.query.pinned === '1'
+      if (pinnedOnly) rows = rows.filter((r) => r.pinned)
 
       const visible = rows.filter((r) => {
-        if (r.committed !== 1) return false   // committed work only, always
+        if (!pinnedOnly && r.committed !== 1) return false   // committed work only, always
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name

@@ -20,6 +20,7 @@ DATA_DIR="${JIRASHEETS_DATA_DIR:-./data}"
 JIRA_URL="${JIRASHEETS_JIRA_URL:-}"
 JIRA_PAT="${JIRASHEETS_JIRA_PAT:-}"
 JIRA_EMAIL="${JIRASHEETS_JIRA_EMAIL:-}"
+GIT_TOKEN="${JIRASHEETS_GIT_TOKEN:-}"
 ADMIN_PASSWORD="${JIRASHEETS_ADMIN_PASSWORD:-}"
 KEK="${JIRASHEETS_KEK:-}"
 PROJECT_KEY=""
@@ -42,6 +43,7 @@ Options
   --jira-url URL           Jira DC base URL
   --jira-pat TOKEN         Jira Personal Access Token (consumed once, then encrypted)
   --jira-email ADDR        your Jira account email (recorded; used for Basic auth if needed)
+  --git-token TOKEN        GitHub token for the Git dashboard (optional; encrypted, never shown)
   --admin-password PW      gates the admin dashboard
   --kek KEY                32-byte base64 token-encryption key (generated if omitted)
   --project KEY            seeds schema discovery with a project
@@ -62,6 +64,7 @@ while [[ $# -gt 0 ]]; do
     --jira-url) JIRA_URL="${2:?}"; shift 2 ;;
     --jira-pat) JIRA_PAT="${2:?}"; shift 2 ;;
     --jira-email) JIRA_EMAIL="${2:?}"; shift 2 ;;
+    --git-token) GIT_TOKEN="${2:?}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:?}"; shift 2 ;;
     --kek) KEK="${2:?}"; shift 2 ;;
     --project) PROJECT_KEY="${2:?}"; shift 2 ;;
@@ -323,6 +326,12 @@ if [[ "$H_JIRA" == "0" && $NON_INTERACTIVE -eq 0 ]]; then
       echo "  Personal Access Token  (supplied)"
     fi
   fi
+  if [[ -z "$GIT_TOKEN" ]]; then
+    read -rs -p "  GitHub token for the Git dashboard (hidden, Enter to skip): " GIT_TOKEN
+    echo
+  else
+    echo "  GitHub token        (supplied)"
+  fi
 fi
 
 # ---- bootstrap values, consumed once --------------------------------------
@@ -338,6 +347,20 @@ if [[ -n "$JIRA_URL" && -n "$JIRA_PAT" && "$H_JIRA" == "0" ]]; then
     warn "jira" "token did not verify — finish it at http://localhost:$PORT/"
   fi
   rm -f /tmp/js_setup.$$
+fi
+
+if [[ -n "$GIT_TOKEN" ]]; then
+  # First-boot-only route: verified against GitHub before storing, sealed at
+  # rest, and never echoed — the value exists only in this process's memory.
+  if curl -fsS --max-time 20 -X POST "http://localhost:$PORT/api/setup/git-token" \
+      -H 'content-type: application/json' \
+      -d "$(GIT_TOKEN="$GIT_TOKEN" node -e 'process.stdout.write(JSON.stringify({token:process.env.GIT_TOKEN}))')" \
+      -o /tmp/js_git.$$ 2>/dev/null; then
+    ok "github token" "$(node -e 'const r=require("/tmp/js_git.'"$$"'");console.log(`verified as ${r.ghLogin}`)' 2>/dev/null || echo configured)"
+  else
+    warn "github token" "did not verify — set it later in the Git dashboard"
+  fi
+  rm -f /tmp/js_git.$$
 fi
 
 if [[ -n "$ADMIN_PASSWORD" ]]; then

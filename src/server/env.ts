@@ -62,6 +62,8 @@ export const env = {
   jiraUrl: pick('jira-url', 'JIRASHEETS_JIRA_URL', ''),
   /** Consumed once at first boot, then stored encrypted (§6.1). */
   jiraPatBootstrap: pick('jira-pat', 'JIRASHEETS_JIRA_PAT', ''),
+  /** Same treatment for the GitHub token: read once, sealed, never echoed. */
+  gitTokenBootstrap: pick('git-token', 'JIRASHEETS_GIT_TOKEN', ''),
   adminPassword: pick('admin-password', 'JIRASHEETS_ADMIN_PASSWORD', ''),
   kek: pick('kek', 'JIRASHEETS_KEK', ''),
   nonInteractive: F['non-interactive'] === true || process.env['CI'] === '1',

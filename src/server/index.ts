@@ -12,7 +12,7 @@ import { hashPassword } from './crypto/envelope.ts'
 import { registerHealth } from './routes/health.ts'
 import { registerSetup, adminConfigured, putSetting } from './routes/setup.ts'
 import { registerAdmin, requireAdmin, seedAdminLogin } from './routes/admin.ts'
-import { registerGit, startGitScheduler } from './routes/git.ts'
+import { registerGit, startGitScheduler, bootstrapGitToken } from './routes/git.ts'
 import { registerStatic } from './routes/static.ts'
 import { registerDemo } from './routes/demo.ts'
 import { registerData } from './routes/data.ts'
@@ -101,6 +101,7 @@ async function main() {
   }
 
   await consumeBootstrap()
+  await bootstrapGitToken()
   seedAdminLogin()
 
   const app = await build()

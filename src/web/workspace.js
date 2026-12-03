@@ -1164,7 +1164,6 @@ function rowMenu(anchor, r, rows) {
     add('Update comments', () => commentsModal(r))
     add('Update status', () => stageMenu(anchor, r))
     add('Add predecessor', () => predEditor(anchor, r))
-    add('📌 Pin to Kanban top items', () => pinDialog(r))
     p.append(el('div', 'sep'))
     for (const childLevel of (S.boot.allowedChildren?.[r.level] ?? [])) {
       add(`+ Add ${childLevel.toUpperCase()}`, () => addRow(childLevel, r.id))
@@ -1861,7 +1860,7 @@ async function viewKanban() {
   }
 
   $('#view').classList.add('boardhost')
-  const strip = await topItemsStrip(boardRows)
+  const strip = await execStoryStrip()
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')
@@ -1887,96 +1886,68 @@ async function viewKanban() {
 }
 
 /**
- * The "Top items" strip — up to four pinned rows, each with its custom
- * sentence. This is the line the standup opens with, so it lives above the
- * columns rather than inside them.
+ * The executive story — up to four lines written by hand, shown above the
+ * board. Not pinned cards: prose. The summary a standup opens with, owned by
+ * whoever runs it.
  */
-async function topItemsStrip(boardRows) {
-  const d = await api('/api/highlights').catch(() => null)
+async function execStoryStrip() {
+  const d = await api('/api/story').catch(() => null)
   if (!d) return null
   const wrap = el('div', 'topitems')
   const head = el('div', 'ti-head')
-  head.append(el('span', 'ti-title', `📌 Top items`))
+  head.append(el('span', 'ti-title', '📌 Top items'))
   head.append(el('span', 'ti-count', `${d.items.length}/${d.max}`))
-  const add = el('button', 'tb mini', '+ Pin an item')
-  add.disabled = d.items.length >= d.max
-  if (add.disabled) add.title = `Holds ${d.max} — remove one first`
-  add.onclick = (e) => popover(e.currentTarget, (p, close) => {
-    p.style.minWidth = '300px'
-    p.append(el('div', 'hd', 'Pin to top'))
-    const pinned = new Set(d.items.map((x) => x.rowId))
-    const cands = boardRows.filter((r) => !pinned.has(r.id))
-    if (!cands.length) p.append(el('div', 'hd', 'Every visible card is already pinned'))
-    for (const r of cands) {
-      const b = el('button')
-      b.append(el('span', 'key', r.issueKey ?? `#${r.serial}`), el('span', null, r.summary.slice(0, 34)))
-      b.onclick = () => { close(); pinDialog(r) }
-      p.append(b)
-    }
-  })
-  head.append(add)
   wrap.append(head)
 
-  if (!d.items.length) {
-    const hint = el('div', 'ti-empty', 'Nothing pinned. Pin up to four items and give each a sentence — the board then opens with what matters.')
-    wrap.append(hint)
-    return wrap
-  }
-  const row = el('div', 'ti-row')
-  for (const h of d.items) {
-    const card = el('div', 'ti-card' + (h.gone ? ' ghost' : ''))
-    const top = el('div', 'ti-top')
-    top.append(el('span', 'key', h.issueKey ?? `#${h.serial ?? '?'}`))
-    top.append(el('span', 'ti-sum', h.summary))
-    if (h.stage) top.append(stageChip(h.stage, h.blocked, false))
-    const rm = el('button', 'rowmenu', '✕')
-    rm.title = 'Remove from top items'
-    rm.onclick = async () => { await guard(() => api(`/api/highlights/${h.id}`, { method: 'DELETE' }), 'Unpinned'); go('kanban') }
-    top.append(rm)
-    card.append(top)
-    const note = el('button', 'ti-note' + (h.note ? '' : ' blank'), h.note ?? 'Add a sentence…')
-    note.title = 'Click to edit the sentence'
-    note.onclick = () => {
-      const inp = el('input'); inp.value = h.note ?? ''; inp.placeholder = 'One sentence on why this is up here'
-      note.replaceWith(inp); inp.focus()
-      let settled = false
-      const doneEdit = async (save) => {
-        if (settled) return
-        settled = true
-        if (save) await api(`/api/highlights/${h.id}`, { method: 'PATCH', body: { note: inp.value } }).catch((e) => toast(e.message, 'err'))
-        go('kanban')
-      }
-      inp.onkeydown = (e) => { if (e.key === 'Enter') doneEdit(true); if (e.key === 'Escape') doneEdit(false) }
-      inp.onblur = () => doneEdit(true)
+  const list = el('div', 'ti-story')
+  const editLine = (node, item) => {
+    const inp = el('input'); inp.value = item?.text ?? ''
+    inp.placeholder = 'One line of the story — Enter saves, empty removes'
+    inp.maxLength = 300
+    node.replaceWith(inp); inp.focus()
+    if (item) inp.select()
+    let settled = false
+    const finish = async (save) => {
+      if (settled) return
+      settled = true
+      const text = inp.value.trim()
+      try {
+        if (!save) { /* nothing */ }
+        else if (item) await api(`/api/story/${item.id}`, { method: 'PATCH', body: { text } })
+        else if (text) await api('/api/story', { method: 'POST', body: { text } })
+      } catch (e) { toast(e.message, 'err', 6000) }
+      go('kanban')
     }
-    card.append(note)
-    row.append(card)
+    inp.onkeydown = (e) => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false) }
+    inp.onblur = () => finish(true)
   }
-  wrap.append(row)
+
+  d.items.forEach((item, i) => {
+    const line = el('div', 'ti-line')
+    line.append(el('span', 'ti-num', String(i + 1)))
+    const txt = el('button', 'ti-text', item.text)
+    txt.title = 'Click to edit — emptying the line removes it'
+    txt.onclick = () => editLine(txt, item)
+    line.append(txt)
+    const rm = el('button', 'rowmenu', '✕')
+    rm.title = 'Remove this line'
+    rm.onclick = async () => { await guard(() => api(`/api/story/${item.id}`, { method: 'DELETE' }), null); go('kanban') }
+    line.append(rm)
+    list.append(line)
+  })
+  if (d.items.length < d.max) {
+    const line = el('div', 'ti-line')
+    line.append(el('span', 'ti-num blank', String(d.items.length + 1)))
+    const add = el('button', 'ti-text blank', d.items.length ? 'Add a line…' : 'Write the story — up to four lines, e.g. "Auth ships Friday; billing slips a week."')
+    add.onclick = () => editLine(add, null)
+    line.append(add)
+    list.append(line)
+  }
+  wrap.append(list)
   return wrap
 }
 
-function pinDialog(r) {
-  modal((m, close) => {
-    m.append(el('h3', null, 'Pin to top items'))
-    m.append(el('div', 'step', rowName(r)))
-    const note = el('input')
-    note.placeholder = 'e.g. Blocking the release — needs review by Friday'
-    m.append(el('label', null, 'Custom sentence (shown on the strip)'), note)
-    const a = el('div', 'acts')
-    const c = el('button', 'tb', 'Cancel'); c.onclick = close
-    const y = el('button', 'tb primary', 'Pin')
-    y.onclick = async () => {
-      close()
-      const res = await guard(() => api('/api/highlights', { method: 'POST', body: { rowId: r.id, note: note.value } }), null)
-      toast(`Pinned — slot ${res.slot} of ${res.of}.`)
-      go('kanban')
-    }
-    a.append(c, y); m.append(a)
-  })
-}
-
-/* ======================= GANTT ======================= */
+/* ======================= GANTT ======================= *//* ======================= GANTT ======================= */
 const DAYMS = 86400000
 async function viewGantt() {
   const qs = new URLSearchParams({ scope: S.ganttScope })
@@ -2236,7 +2207,12 @@ async function viewGit() {
 
   H('GitHub token', 'One token reads every repo here. Verified against api.github.com before it is saved, encrypted at rest like the Jira PAT, and never readable back.')
   if (st.tokenConfigured) {
-    body.append(el('div', 'note ok', `Connected as ${st.ghLogin} · fingerprint ${st.fingerprint} · verified ${new Date(st.verifiedAt).toLocaleString()}`))
+    const bits = [`Connected as ${st.ghLogin}`, `fingerprint ${st.fingerprint}`,
+      `verified ${new Date(st.verifiedAt).toLocaleString()}`]
+    if (st.daysToExpiry != null) bits.push(`expires in ${st.daysToExpiry}d`)
+    const kind = st.lastError ? 'err' : (st.daysToExpiry != null && st.daysToExpiry < 14 ? 'warn' : 'ok')
+    body.append(el('div', `note ${kind}`,
+      st.lastError ? `${st.lastError} (was ${st.ghLogin}, fingerprint ${st.fingerprint})` : bits.join(' · ')))
   }
   const trow = el('div', 'inline')
   const tin = el('input'); tin.type = 'password'; tin.placeholder = st.tokenConfigured ? 'Paste a new token to rotate' : 'ghp_… or a fine-grained token'
@@ -2331,23 +2307,43 @@ async function viewGit() {
     srow.append(sin, sb); body.append(srow)
   }
 
-  const commits = (await api('/api/git/commits')).commits
-  H('Recent commits', 'Latest 100 across all repos. Rows with a key chip were linked automatically.')
+  const commits = (await api('/api/git/commits' + (S.gitMergesOnly ? '?merges=1' : ''))).commits
+  const merges = commits.filter((c) => c.is_merge)
+  H('Recent activity', 'Latest across all repos — merges are what actually landed; rows with a key chip were linked automatically.')
+  const frow = el('div', 'inline')
+  const mt = el('button', 'tb', S.gitMergesOnly ? 'Showing merges only' : 'Merges only')
+  mt.setAttribute('aria-pressed', String(!!S.gitMergesOnly))
+  mt.onclick = () => { S.gitMergesOnly = !S.gitMergesOnly; viewGit() }
+  frow.append(mt, el('span', null, `${commits.length} shown · ${merges.length} merges`))
+  body.append(frow)
   const ct = el('table', 'list')
-  ct.innerHTML = '<thead><tr><th>Commit</th><th>Author</th><th>When</th><th>Issue keys</th></tr></thead><tbody></tbody>'
-  for (const c of commits.slice(0, 30)) {
+  ct.innerHTML = '<thead><tr><th></th><th>Commit</th><th>Repo</th><th>Author</th><th>When</th><th>Issue keys</th></tr></thead><tbody></tbody>'
+  const rel = (t) => {
+    if (!t) return '—'
+    const d = Math.round((Date.now() - t) / 3_600_000)
+    return d < 1 ? 'just now' : d < 24 ? `${d}h ago` : `${Math.round(d / 24)}d ago`
+  }
+  for (const c of commits.slice(0, 40)) {
     const tr = el('tr')
-    const m = el('td'); const ca = el('a', null, c.message.slice(0, 64)); ca.href = c.url; ca.target = '_blank'; ca.rel = 'noreferrer'
+    const badge = el('td')
+    if (c.is_merge) { const b = el('span', 'chip upd', '⇄ merge'); b.title = 'A merge — this landed'; badge.append(b) }
+    else badge.append(el('span', 'chip blank', 'commit'))
+    tr.append(badge)
+    const m = el('td'); const ca = el('a', null, c.message.slice(0, 60)); ca.href = c.url; ca.target = '_blank'; ca.rel = 'noreferrer'
     m.append(el('span', 'key', c.sha.slice(0, 7) + ' '), ca); tr.append(m)
+    tr.append(el('td', 'mono', `${c.owner}/${c.name}`))
     tr.append(el('td', null, c.author ?? '—'))
-    tr.append(el('td', 'mono', c.committed_at ? new Date(c.committed_at).toLocaleDateString() : '—'))
+    const wt = el('td', 'mono', rel(c.committed_at))
+    wt.title = c.committed_at ? new Date(c.committed_at).toLocaleString() : ''
+    tr.append(wt)
     const kt = el('td')
     for (const k of JSON.parse(c.issue_keys)) kt.append(el('span', 'chip upd', k))
     if (kt.children.length === 0) kt.append(el('span', 'chip blank', '—'))
     tr.append(kt)
     ct.querySelector('tbody').append(tr)
   }
-  body.append(commits.length ? ct : el('div', 'note warn', 'No commits parsed yet — add a repo and press Parse now.'))
+  body.append(commits.length ? ct : el('div', 'note warn',
+    S.gitMergesOnly ? 'No merges parsed yet.' : 'No commits parsed yet — add a repo and press Parse now.'))
 
   const host = el('div'); host.style.cssText = 'overflow:auto;height:100%'
   host.append(body)

@@ -49,6 +49,57 @@ async function gh<T>(path: string, token: string): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/**
+ * Validate-then-store, shared by every way a token can arrive (setup route,
+ * admin rotation, install-time env). Reads GitHub's
+ * `github-authentication-token-expiration` header so renewal becomes a
+ * banner instead of an outage. The token itself is sealed and never
+ * readable back through any route.
+ */
+export async function saveGhToken(token: string): Promise<{ login: string; expiresAt: number | null }> {
+  const res = await fetch('https://api.github.com/user', {
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: 'application/vnd.github+json',
+      'user-agent': 'JiraSheets/0.1',
+      'x-github-api-version': '2022-11-28',
+    },
+  })
+  if (!res.ok) {
+    let msg = `GitHub ${res.status}`
+    try { msg = (JSON.parse(await res.text()) as { message?: string }).message ?? msg } catch { /* html */ }
+    throw Object.assign(new Error(msg), { status: res.status })
+  }
+  const me = await res.json() as { login: string }
+  // e.g. "2027-01-15 12:00:00 UTC" on fine-grained tokens; absent on classic ones
+  const expHdr = res.headers.get('github-authentication-token-expiration')
+  const expiresAt = expHdr ? (Date.parse(expHdr.replace(' UTC', 'Z').replace(' ', 'T')) || null) : null
+  const s = seal(token, kek)
+  run(
+    `INSERT INTO git_token (id, token_cipher, token_nonce, dek_cipher, token_fingerprint, gh_login, expires_at, verified_at, last_error)
+     VALUES (1,?,?,?,?,?,?,?,NULL)
+     ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher, token_nonce=excluded.token_nonce,
+       dek_cipher=excluded.dek_cipher, token_fingerprint=excluded.token_fingerprint,
+       gh_login=excluded.gh_login, expires_at=excluded.expires_at, verified_at=excluded.verified_at, last_error=NULL`,
+    s.cipher, s.nonce, s.dekCipher, s.fingerprint, me.login, expiresAt, now(),
+  )
+  registerSecret(token)
+  log.info('github token saved', { login: me.login, fingerprint: s.fingerprint, expiresAt })
+  return { login: me.login, expiresAt }
+}
+
+/** Install-time entry: consume JIRASHEETS_GIT_TOKEN once, like the Jira PAT. */
+export async function bootstrapGitToken() {
+  if (!env.gitTokenBootstrap) return
+  if (get('SELECT 1 FROM git_token WHERE id=1')) return
+  try {
+    const r = await saveGhToken(env.gitTokenBootstrap)
+    log.info('github token configured from bootstrap value', { login: r.login })
+  } catch (e) {
+    log.warn('bootstrap GitHub token failed verification — set it in the Git dashboard', { reason: String((e as Error).message) })
+  }
+}
+
 /* ---- parse ---------------------------------------------------------------- */
 
 type GhCommit = {
@@ -132,6 +183,11 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
   if (!repo) throw new Error('No such repo')
   const token = readGhToken()
   if (!token) throw new Error('No GitHub token configured')
+  const markAuthFailure = (e: unknown) => {
+    if ((e as { status?: number }).status === 401) {
+      run("UPDATE git_token SET last_error='401 — token expired or revoked. Update it in the Git dashboard.' WHERE id=1")
+    }
+  }
 
   let fetched = 0, matched = 0, linked = 0
   const advanced: string[] = []
@@ -161,6 +217,7 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
     })
     return { fetched, matched, linked, advanced, held }
   } catch (e) {
+    markAuthFailure(e)
     run('UPDATE git_repo SET last_status=?, last_error=?, last_parsed_at=? WHERE id=?',
       'error', String((e as Error).message).slice(0, 300), now(), repoId)
     throw e
@@ -189,13 +246,15 @@ export function startGitScheduler() {
 
 export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>) {
   app.get('/api/git/status', async () => {
-    const t = get<{ gh_login: string | null; token_fingerprint: string | null; verified_at: number | null; last_error: string | null }>(
-      'SELECT gh_login, token_fingerprint, verified_at, last_error FROM git_token WHERE id=1',
+    const t = get<{ gh_login: string | null; token_fingerprint: string | null; verified_at: number | null; last_error: string | null; expires_at: number | null }>(
+      'SELECT gh_login, token_fingerprint, verified_at, last_error, expires_at FROM git_token WHERE id=1',
     )
     return {
       tokenConfigured: !!t,
       ghLogin: t?.gh_login ?? null,
       fingerprint: t?.token_fingerprint ?? null,
+      expiresAt: t?.expires_at ?? null,
+      daysToExpiry: t?.expires_at ? Math.floor((t.expires_at - Date.now()) / 86_400_000) : null,
       verifiedAt: t?.verified_at ?? null,
       lastError: t?.last_error ?? null,
       repos: all(`SELECT id, owner, name, default_branch, parse_interval_min, last_parsed_at,
@@ -203,23 +262,34 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
     }
   })
 
-  /** Set the token: validated against /user BEFORE it replaces anything. */
+  /** Rotate the token: validated against /user BEFORE it replaces anything. */
   app.put<{ Body: { token: string } }>('/api/git/token', { preHandler: requireAdmin }, async (req, reply) => {
     const token = (req.body?.token ?? '').trim()
     if (!token) return reply.code(400).send({ error: { code: 'missing', message: 'token is required' } })
     try {
-      const me = await gh<{ login: string }>('/user', token)
-      const s = seal(token, kek)
-      run(
-        `INSERT INTO git_token (id, token_cipher, token_nonce, dek_cipher, token_fingerprint, gh_login, verified_at, last_error)
-         VALUES (1,?,?,?,?,?,?,NULL)
-         ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher, token_nonce=excluded.token_nonce,
-           dek_cipher=excluded.dek_cipher, token_fingerprint=excluded.token_fingerprint,
-           gh_login=excluded.gh_login, verified_at=excluded.verified_at, last_error=NULL`,
-        s.cipher, s.nonce, s.dekCipher, s.fingerprint, me.login, now(),
-      )
-      registerSecret(token)
-      return { ok: true, ghLogin: me.login }
+      const r = await saveGhToken(token)
+      return { ok: true, ghLogin: r.login, expiresAt: r.expiresAt }
+    } catch (e) {
+      return reply.code(400).send({ error: { code: 'verify_failed', message: String((e as Error).message) } })
+    }
+  })
+
+  /**
+   * Setup-time entry, open like the other /api/setup routes — but ONLY while
+   * no token exists. Once one is set, every change goes through the
+   * admin-gated rotation above.
+   */
+  app.post<{ Body: { token: string } }>('/api/setup/git-token', async (req, reply) => {
+    if (get('SELECT 1 FROM git_token WHERE id=1')) {
+      return reply.code(409).send({
+        error: { code: 'already_set', message: 'A GitHub token is already configured — rotate it from the Git dashboard (admin).' },
+      })
+    }
+    const token = (req.body?.token ?? '').trim()
+    if (!token) return reply.code(400).send({ error: { code: 'missing', message: 'token is required' } })
+    try {
+      const r = await saveGhToken(token)
+      return { ok: true, ghLogin: r.login, expiresAt: r.expiresAt }
     } catch (e) {
       return reply.code(400).send({ error: { code: 'verify_failed', message: String((e as Error).message) } })
     }
@@ -307,14 +377,17 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
     return { ok: true, sha: sha.slice(0, 7), ...eff }
   })
 
-  app.get<{ Querystring: { repoId?: string; matched?: string } }>('/api/git/commits', async (req) => ({
+  app.get<{ Querystring: { repoId?: string; matched?: string; merges?: string } }>('/api/git/commits', async (req) => ({
     commits: all(
-      `SELECT c.sha, c.message, c.author, c.committed_at, c.url, c.issue_keys, r.owner, r.name
+      `SELECT c.sha, c.message, c.author, c.committed_at, c.url, c.issue_keys, r.owner, r.name,
+              CASE WHEN c.message LIKE 'Merge %' OR c.message LIKE 'Merged %' THEN 1 ELSE 0 END is_merge
          FROM git_commit c JOIN git_repo r ON r.id=c.repo_id
         WHERE (? = 0 OR c.repo_id = ?) AND (? = 0 OR c.issue_keys <> '[]')
+          AND (? = 0 OR c.message LIKE 'Merge %' OR c.message LIKE 'Merged %')
         ORDER BY c.committed_at DESC LIMIT 100`,
       Number(req.query.repoId ?? 0), Number(req.query.repoId ?? 0),
       req.query.matched === '1' ? 1 : 0,
+      req.query.merges === '1' ? 1 : 0,
     ),
   }))
 }

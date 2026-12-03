@@ -542,60 +542,45 @@ export function registerMutate(app: FastifyInstance) {
     },
   )
 
-  /* ---------------- Kanban top items (§8.4) ---------------- */
+  /* ---------------- Kanban executive story (§8.4) ---------------- */
 
-  const MAX_HIGHLIGHTS = 4
+  const MAX_STORY = 4
 
-  app.get('/api/highlights', async () => ({
-    max: MAX_HIGHLIGHTS,
-    items: all<{ id: number; row_id: number; note: string | null; position: number }>(
-      'SELECT id, row_id, note, position FROM kanban_highlight ORDER BY position, id',
-    ).map((h) => {
-      const r = get<{ issue_key: string | null; summary: string; stage: string | null; blocked: number; serial: number | null; sheet_id: number; deleted_at: number | null }>(
-        'SELECT issue_key, summary, stage, blocked, serial, sheet_id, deleted_at FROM row WHERE id=?', h.row_id,
-      )
-      return {
-        id: h.id, rowId: h.row_id, note: h.note, position: h.position,
-        issueKey: r?.issue_key ?? null, summary: r?.summary ?? '(deleted row)',
-        stage: r?.stage ?? null, blocked: !!r?.blocked, serial: r?.serial ?? null,
-        sheetId: r?.sheet_id ?? null, gone: !r || !!r.deleted_at,
-      }
-    }),
+  app.get('/api/story', async () => ({
+    max: MAX_STORY,
+    items: all('SELECT id, text, position FROM exec_story ORDER BY position, id'),
   }))
 
-  app.post<{ Body: { rowId: number; note?: string } }>('/api/highlights', async (req, reply) => {
-    const rowId = Number(req.body?.rowId)
-    if (!get('SELECT 1 FROM row WHERE id=? AND deleted_at IS NULL', rowId)) {
-      return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
-    }
-    if (get('SELECT 1 FROM kanban_highlight WHERE row_id=?', rowId)) {
-      return reply.code(409).send({ error: { code: 'already_pinned', message: 'That item is already pinned' } })
-    }
-    const n = get<{ n: number }>('SELECT COUNT(*) n FROM kanban_highlight')?.n ?? 0
-    if (n >= MAX_HIGHLIGHTS) {
+  app.post<{ Body: { text: string } }>('/api/story', async (req, reply) => {
+    const text = (req.body?.text ?? '').trim()
+    if (!text) return reply.code(400).send({ error: { code: 'empty', message: 'Write the line first' } })
+    const n = get<{ n: number }>('SELECT COUNT(*) n FROM exec_story')?.n ?? 0
+    if (n >= MAX_STORY) {
       return reply.code(409).send({
-        error: { code: 'full', message: `Top items holds ${MAX_HIGHLIGHTS}. Remove one first — a list that grows stops being a top-items list.` },
+        error: { code: 'full', message: `The story holds ${MAX_STORY} lines. An executive summary that grows stops being one.` },
       })
     }
-    run('INSERT INTO kanban_highlight (row_id, note, position, created_at) VALUES (?,?,?,?)',
-      rowId, (req.body?.note ?? '').trim() || null, n, now())
-    return { ok: true, slot: n + 1, of: MAX_HIGHLIGHTS }
+    run('INSERT INTO exec_story (text, position, created_at) VALUES (?,?,?)', text.slice(0, 300), n, now())
+    return { ok: true, slot: n + 1, of: MAX_STORY }
   })
 
-  app.patch<{ Params: { id: string }; Body: { note?: string } }>('/api/highlights/:id', async (req, reply) => {
+  app.patch<{ Params: { id: string }; Body: { text: string } }>('/api/story/:id', async (req, reply) => {
     const id = Number(req.params.id)
-    if (!get('SELECT 1 FROM kanban_highlight WHERE id=?', id)) {
-      return reply.code(404).send({ error: { code: 'not_found', message: 'No such pin' } })
+    if (!get('SELECT 1 FROM exec_story WHERE id=?', id)) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No such line' } })
     }
-    run('UPDATE kanban_highlight SET note=? WHERE id=?', (req.body?.note ?? '').trim() || null, id)
-    return { ok: true }
+    const text = (req.body?.text ?? '').trim()
+    if (!text) { run('DELETE FROM exec_story WHERE id=?', id) }   // emptied = removed
+    else run('UPDATE exec_story SET text=? WHERE id=?', text.slice(0, 300), id)
+    all<{ id: number }>('SELECT id FROM exec_story ORDER BY position, id')
+      .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
+    return { ok: true, removed: !text }
   })
 
-  app.delete<{ Params: { id: string } }>('/api/highlights/:id', async (req) => {
-    run('DELETE FROM kanban_highlight WHERE id=?', Number(req.params.id))
-    // close the gap so new pins land at the end
-    all<{ id: number }>('SELECT id FROM kanban_highlight ORDER BY position, id')
-      .forEach((h, i) => run('UPDATE kanban_highlight SET position=? WHERE id=?', i, h.id))
+  app.delete<{ Params: { id: string } }>('/api/story/:id', async (req) => {
+    run('DELETE FROM exec_story WHERE id=?', Number(req.params.id))
+    all<{ id: number }>('SELECT id FROM exec_story ORDER BY position, id')
+      .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
     return { ok: true }
   })
 

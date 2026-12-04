@@ -60,8 +60,8 @@ function restoreFilters() {
 
 const S = {
   boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
-  ganttColor: 'feat', ganttZoom: 'week',
-  showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
+  ganttColor: 'feat', ganttZoom: 'week',   // colour follows scope: per FEAT in one epic, per EPIC in the rollup
+  showDeps: true, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
   epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
@@ -99,21 +99,13 @@ const labChip = (name) => el('span', 'chip lab', name)
 const featColorVar = (r) => r.barColor ? `var(--${r.barColor})` : 'var(--border)'
 const epicColorVar = (r) => r.epicColor ? `var(--${r.epicColor})` : 'var(--accent)'
 
-const COLOR_MODES = [
-  ['feat', 'per FEAT'],
-  ['epic', 'per EPIC'],
-  ['stage', 'per stage'],
-  ['owner', 'per owner'],
-]
-/** One place that decides a bar's colour, so grid dots and Gantt bars agree. */
+/**
+ * One place that decides a bar's colour, so grid dots and Gantt bars agree.
+ * The mode is automatic: per FEAT inside one epic, per EPIC in the global
+ * rollup — the manual colour switcher was redundant and is gone.
+ */
 function barColorFor(b) {
   if (S.ganttColor === 'epic') return epicColorVar(b)
-  if (S.ganttColor === 'stage') return `var(--s-${b.stage ?? 'to_start'}-br, var(--border))`
-  if (S.ganttColor === 'owner') {
-    const name = b.values?.owner?.name
-    const i = name ? (S.boot.people.findIndex((p) => p.username === name) + 1) : 0
-    return i > 0 ? `var(--feat-${((i - 1) % 8) + 1})` : 'var(--border)'
-  }
   return featColorVar(b)
 }
 const rowName = (r) => `${r.issueKey ?? '#' + (r.serial ?? r.id)} ${r.summary}`
@@ -2292,6 +2284,7 @@ async function viewGantt() {
   // the Epics dropdown IS the scope.
   const realEpics = [...S.epicSel].filter((x) => x > 0)
   const singleEpic = !S.epicSel.has(-1) && realEpics.length === 1 ? realEpics[0] : null
+  S.ganttColor = singleEpic ? 'feat' : 'epic'   // colour follows scope automatically
   const qs = new URLSearchParams(singleEpic
     ? { scope: 'sheet', sheetId: String(singleEpic), pull: 'all' }
     : { scope: 'global', pull: 'feat' })
@@ -2318,23 +2311,12 @@ async function viewGantt() {
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
 
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
-  for (const [k, label] of [['showDeps', 'Dependencies'], ['showCrit', 'Critical path'], ['showSlack', 'Slack']]) {
-    const b = el('button', 'tb', label); b.setAttribute('aria-pressed', String(S[k]))
-    b.onclick = () => { S[k] = !S[k]; go('gantt') }; bar.append(b)
+  {
+    // Critical path and slack are always-on information, not modes; the
+    // colour scheme follows the scope. Only the deps overlay stays a toggle.
+    const b = el('button', 'tb', 'Dependencies'); b.setAttribute('aria-pressed', String(S.showDeps))
+    b.onclick = () => { S.showDeps = !S.showDeps; go('gantt') }; bar.append(b)
   }
-  const curMode = COLOR_MODES.find(([v]) => v === S.ganttColor) ?? COLOR_MODES[0]
-  const cb = el('button', 'tb', `Colour: ${curMode[1]}`)
-  cb.title = 'Cycle: per FEAT → per EPIC → per stage → per owner'
-  cb.onclick = (e) => popover(e.currentTarget, (p, close) => {
-    p.append(el('div', 'hd', 'Colour bars by'))
-    for (const [v, label] of COLOR_MODES) {
-      const b = el('button')
-      b.append(el('span', null, S.ganttColor === v ? '●' : '○'), el('span', null, label))
-      b.onclick = () => { S.ganttColor = v; close(); go('gantt') }
-      p.append(b)
-    }
-  })
-  bar.append(cb)
   for (const z of ['day', 'week', 'month']) {
     const b = el('button', 'tb', z); b.setAttribute('aria-pressed', String(S.ganttZoom === z))
     b.onclick = () => { S.ganttZoom = z; go('gantt') }; bar.append(b)
@@ -2442,15 +2424,15 @@ async function viewGantt() {
     const isParent = bars.some((o) => o.parentId === b.id) || b.level === 'epic'
     const derived = isParent && b.duration == null
     const color = barColorFor(b)
-    if (S.showSlack && b.slack > 0 && !derived) svg.append(mk('rect', { x: x1, y: y + 4, width: Math.max(b.slack * px, 1), height: 6, rx: 2 }, 'slack'))
+
     const rect = mk('rect', { x: x0, y, width: w, height: 14, rx: 3 })
     const doneish = ['done', 'testing_done', 'automation_done'].includes(b.stage)
     if (derived) { rect.setAttribute('fill', 'none'); rect.setAttribute('stroke', color); rect.setAttribute('stroke-dasharray', '3 2') }
     else if (b.stage === 'to_start') { rect.setAttribute('fill', 'var(--bg)'); rect.setAttribute('stroke', color) }
     else { rect.setAttribute('fill', color); rect.setAttribute('opacity', doneish ? '1' : '0.82') }
     if (b.committed !== 1) rect.setAttribute('opacity', '0.4')
-    rect.setAttribute('stroke-width', b.critical && S.showCrit ? '2.5' : '1')
-    if (b.critical && S.showCrit) rect.setAttribute('stroke', 'var(--blocked-br)')
+    rect.setAttribute('stroke-width', b.critical ? '2.5' : '1')
+    if (b.critical) rect.setAttribute('stroke', 'var(--blocked-br)')
     rect.style.cursor = 'pointer'
     rect.onclick = () => scheduleModal(b)
     const ti = mk('title')
@@ -2541,12 +2523,6 @@ async function viewGantt() {
       const sh = (d.sheets ?? []).find((x) => x.id === b.sheetId)
       legend.append(sw(epicColorVar(b), (sh?.name ?? '').slice(0, 20)))
     }
-  } else if (S.ganttColor === 'owner') {
-    legend.append(el('span', null, 'Owner:'))
-    S.boot.people.forEach((p, i) => legend.append(sw(`var(--feat-${(i % 8) + 1})`, p.display_name)))
-  } else {
-    legend.append(el('span', null, 'Stage:'))
-    for (const st of STAGES) legend.append(sw(`var(--s-${st}-br, var(--border))`, STAGE_LABEL[st]))
   }
   legend.append(el('span', null, '· hollow = derived · faded = not committed · ⚠ red = past its end date · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
   lg.append(legend); $('#view').append(lg)

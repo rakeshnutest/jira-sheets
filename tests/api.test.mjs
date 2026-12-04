@@ -450,3 +450,26 @@ test('sheet create/rename/delete round-trip; new epic sheet gets its epic row', 
   const names = (await api('/api/app/bootstrap')).json.sheets.map(s => s.name)
   assert.ok(!names.includes('Renamed Epic'))
 })
+
+test('boards filter by FEAT: featIds narrows kanban, pinned and commit board; -1 = none', async () => {
+  await loadWorld()
+  const board = (await api('/api/board')).json
+  assert.ok(Array.isArray(board.feats) && board.feats.length > 0, 'board response lists feats for the dropdown')
+  const feat = board.feats[0]
+
+  const narrowed = (await api(`/api/board?featIds=${feat.id}`)).json
+  const cards = narrowed.columns.flatMap(c => c.rows)
+  assert.ok(cards.length > 0, 'the demo feat has committed cards')
+  assert.ok(cards.every(c => c.feat && c.feat.id === feat.id), 'every card belongs to the selected FEAT')
+
+  assert.equal(boardIds((await api('/api/board?featIds=-1')).json).length, 0, 'feat sentinel empties the kanban')
+
+  const cb = (await api(`/api/commit-board?featIds=${feat.id}`)).json
+  const cbRows = cb.columns.flatMap(c => c.groups.flatMap(g => g.rows))
+  assert.ok(cbRows.every(r => r.feat && r.feat.id === feat.id), 'commit board honors the FEAT filter')
+  assert.ok(Array.isArray(cb.feats), 'commit board lists feats too')
+  assert.equal((await api('/api/commit-board?featIds=-1')).json.columns.reduce((n, c) => n + c.count, 0), 0)
+
+  const exp = await api(`/api/export?format=json&view=board&featIds=${feat.id}`)
+  assert.equal(exp.json.rows.length, cards.length, 'per-tab export reproduces the FEAT-filtered board')
+})

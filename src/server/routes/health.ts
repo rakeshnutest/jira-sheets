@@ -22,7 +22,8 @@ const API_INDEX = {
     'GET /api/rows/:id/predecessor-candidates', 'POST /api/dependencies', 'DELETE /api/dependencies/:id'],
   boards: ['GET /api/board', 'GET /api/commit-board', 'GET /api/gantt', 'GET /api/highlights-removed—see /api/story',
     'GET /api/story', 'POST /api/story', 'PATCH /api/story/:id', 'DELETE /api/story/:id'],
-  io: ['GET /api/export', 'GET /api/push/payloads', 'POST /api/push/apply', 'POST /api/push', 'POST /api/pull'],
+  io: ['GET /api/export', 'GET /api/push/payloads', 'GET /api/push/mapping', 'GET /api/required-fields',
+    'POST /api/push/apply', 'POST /api/push', 'POST /api/pull'],
   git: ['GET /api/git/status', 'PUT /api/git/token (admin)', 'POST /api/git/repos (admin)',
     'DELETE /api/git/repos/:id (admin)', 'POST /api/git/repos/:id/parse', 'PATCH /api/git/repos/:id (admin)', 'GET /api/git/commits'],
   admin: ['POST /api/admin/login', 'POST /api/admin/logout', 'GET /api/admin/session', 'PUT /api/admin/passphrase',
@@ -30,6 +31,7 @@ const API_INDEX = {
     'GET/POST /api/admin/kpis', 'GET /api/admin/kpis/:id/usage', 'DELETE /api/admin/kpis/:id',
     'GET/POST /api/admin/labels', 'POST /api/admin/labels/bulk', 'DELETE /api/admin/labels/:id',
     'GET/POST/PATCH/DELETE /api/admin/people(/:id)', 'GET/POST/PATCH/DELETE /api/admin/fields(/:id)',
+    'GET/PUT /api/admin/required-fields',
     'GET /api/admin/calendars', 'POST /api/admin/calendars/:id/holidays', 'DELETE /api/admin/calendars/:id/holidays/:date',
     'GET /api/admin/health', 'GET /api/admin/audit'],
 }

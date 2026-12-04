@@ -6,6 +6,9 @@ import { existsSync, writeFileSync } from 'node:fs'
 import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute, previewShift, loadCalendar, workingDaysInclusive, parse as parseIso } from '../schedule.ts'
 import { isDemo } from './demo.ts'
+import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
+import { requiredFor } from './mutate.ts'
+import { MAPPING, MAPPING_BY_LEVEL } from '../../../config/jira.mapping.ts'
 
 type RowRec = {
   id: number; sheet_id: number; level: string; parent_row_id: number | null
@@ -245,6 +248,7 @@ export function registerData(app: FastifyInstance) {
       stages: STAGES,
       // The UI builds its "+ Add …" menus from this, so the rules live in one place.
       allowedChildren: { epic: ['feat'], feat: ['task', 'subtask'], task: ['subtask'], subtask: [] },
+      requiredFields: Object.fromEntries(['epic', 'feat', 'task', 'subtask'].map((l) => [l, requiredFor(l)])),
       people: all('SELECT username, display_name, color_idx FROM app_user ORDER BY color_idx'),
       kpis: all('SELECT id, key, label, color FROM kpi_option WHERE active=1 ORDER BY position'),
       labels: all('SELECT id, name, color, is_system FROM label_catalog WHERE active=1 ORDER BY position'),
@@ -462,7 +466,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Commit board — three columns (§8.3). */
-  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string; sheetIds?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string; sheetIds?: string; featIds?: string } }>(
     '/api/commit-board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -473,6 +477,9 @@ export function registerData(app: FastifyInstance) {
       const cbRaw = (req.query.sheetIds ?? '').split(',').map(Number)
       const cbNone = cbRaw.includes(-1)
       const wantSheets = cbRaw.filter((n) => n > 0)
+      const fbRaw = (req.query.featIds ?? '').split(',').map(Number)
+      const fbNone = fbRaw.includes(-1)
+      const wantFeats = fbRaw.filter((n) => n > 0)
 
       const rows = all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -481,8 +488,9 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate)
 
       const match = (r: ReturnType<typeof hydrate>) => {
-        if (cbNone) return false
+        if (cbNone || fbNone) return false
         if (wantSheets.length && !wantSheets.includes(r.sheetId)) return false
+        if (wantFeats.length && !(r.feat && wantFeats.includes(r.feat.id))) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -512,6 +520,7 @@ export function registerData(app: FastifyInstance) {
       }))
       return {
         columns,
+        feats: workbookFeats(wb.id),
         total: rows.length,
         shown: visible.length,
         capacity: (() => {
@@ -528,7 +537,11 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Kanban — committed only (§8.4). */
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; pinned?: string } }>(
+  const workbookFeats = (wbId: number) => all<{ id: number; summary: string; sheet_id: number; bar_color: string | null }>(
+    `SELECT r.id, r.summary, r.sheet_id, r.bar_color FROM row r JOIN sheet s ON s.id=r.sheet_id
+       WHERE s.workbook_id=? AND r.level='feat' AND r.deleted_at IS NULL ORDER BY s.position, r.position`, wbId)
+
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -550,6 +563,13 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate)
       if (selectedNone) rows = []
       else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
+      // FEAT scoping, same sentinel semantics: -1 = explicitly none.
+      const fRaw = (req.query.featIds ?? '').split(',').map(Number)
+      if (fRaw.includes(-1)) rows = []
+      else {
+        const fids = fRaw.filter((n) => Number.isInteger(n) && n > 0)
+        if (fids.length) rows = rows.filter((r) => r.feat && fids.includes(r.feat.id))
+      }
       // The pinned board is the hand-picked set: pinned cards regardless of
       // commit state — you pinned it because you want eyes on it.
       const pinnedOnly = req.query.pinned === '1'
@@ -575,6 +595,7 @@ export function registerData(app: FastifyInstance) {
         committedOnly: true,
         scope: ids.length ? 'selection' : 'workbook',
         sheetIds: ids,
+        feats: workbookFeats(wb.id),
         shown: visible.length,
         total: rows.length,
         notCommitted: rows.filter((r) => r.committed !== 1).length,
@@ -776,72 +797,54 @@ export function registerData(app: FastifyInstance) {
         sheetFilter ? 'SELECT id,name,epic_issue_key FROM sheet WHERE id=?' : 'SELECT id,name,epic_issue_key FROM sheet WHERE archived_at IS NULL ORDER BY position',
         ...(sheetFilter ? [sheetFilter] : []),
       )
-      type Op = { op: string; rowId: number; key: string | null; summary: string; method: string; path: string; body: unknown }
-      const ops: Op[] = []
       const TYPE: Record<string, string> = {
         epic: '__TODO_ISSUETYPE_EPIC__', feat: '__TODO_ISSUETYPE_FEAT__',
         task: '__TODO_ISSUETYPE_TASK__', subtask: '__TODO_ISSUETYPE_SUBTASK__',
       }
+      const ops: JiraOp[] = []
+      const skipped: SkipReport[] = []
       for (const sh of sheets) {
         for (const r of sheetRows(sh.id)) {
           if (rowFilter && r.id !== rowFilter) continue
-          const fieldsOf = () => {
-            const f: Record<string, unknown> = {}
-            const pri = r.values['priority'] as { value?: string } | null
-            if (pri?.value) f['priority'] = { name: pri.value }
-            const own = r.values['owner'] as { name?: string } | null
-            if (own?.name) f['assignee'] = { name: own.name }   // DC uses name, not accountId
-            if (r.end) f['duedate'] = r.end
-            if (r.labels.length) f['labels'] = r.labels
-            if (r.description) f['description'] = r.description
-            return f
-          }
-          if (!r.issueKey) {
-            ops.push({
-              op: 'create', rowId: r.id, key: null, summary: r.summary,
-              method: 'POST', path: '/rest/api/2/issue',
-              body: {
-                fields: {
-                  project: { key: wb.jira_project_key },
-                  issuetype: { id: TYPE[r.level] ?? TYPE['task'] },
-                  summary: r.summary,
-                  ...(r.level === 'epic' ? { '__TODO_CF_EPIC_NAME__': r.summary } : {}),
-                  ...(r.level !== 'epic' && sh.epic_issue_key ? { '__TODO_CF_EPIC_LINK__': sh.epic_issue_key } : {}),
-                  ...fieldsOf(),
-                },
-              },
-            })
-          } else if (r.dirty > 0) {
-            ops.push({
-              op: 'update', rowId: r.id, key: r.issueKey, summary: r.summary,
-              method: 'PUT', path: `/rest/api/2/issue/${r.issueKey}`,
-              body: { fields: { summary: r.summary, ...fieldsOf() } },
-            })
-          }
-          if (r.issueKey && r.stage && r.stage !== 'to_start') {
-            ops.push({
-              op: 'transition', rowId: r.id, key: r.issueKey, summary: r.summary,
-              method: 'POST', path: `/rest/api/2/issue/${r.issueKey}/transitions`,
-              body: { transition: { id: `__TODO_TRANSITION_${r.stage.toUpperCase()}__` } },
-            })
-          }
-          for (const c of all<{ body: string }>(
+          const pending = all<{ body: string }>(
             "SELECT body FROM comment WHERE row_id=? AND post_state='pending'", r.id,
-          )) {
-            ops.push({
-              op: 'comment', rowId: r.id, key: r.issueKey, summary: r.summary,
-              method: 'POST', path: `/rest/api/2/issue/${r.issueKey ?? '<create-first>'}/comment`,
-              body: { body: c.body },
-            })
-          }
+          ).map((c) => c.body)
+          const compiled = compileRow({
+            projectKey: wb.jira_project_key,
+            epicKey: sh.epic_issue_key,
+            row: {
+              id: r.id, level: r.level, issueKey: r.issueKey, summary: r.summary,
+              description: r.description, stage: r.stage, start: r.start, end: r.end,
+              labels: r.labels, dirty: r.dirty, dirtyFields: r.dirtyFields, values: r.values,
+              predecessors: r.predecessors.map((p) => ({ issueKey: p.issueKey, serial: p.serial, type: p.type, lag: p.lag })),
+            },
+            pendingComments: pending,
+            mapping: MAPPING,
+            issueTypeIds: TYPE,
+            epicNameField: '__TODO_CF_EPIC_NAME__',
+            epicLinkField: '__TODO_CF_EPIC_LINK__',
+          })
+          ops.push(...compiled.ops)
+          skipped.push(...compiled.skipped)
         }
+      }
+      // One group per Chia row: creating a task that carries a link is two
+      // calls (create, then comment) — the group + seq make the order explicit.
+      const groups: Array<{ group: string; rowId: number; key: string | null; summary: string; calls: number }> = []
+      for (const o of ops) {
+        const g = groups.find((x) => x.group === o.group)
+        if (g) g.calls++
+        else groups.push({ group: o.group, rowId: o.rowId, key: o.key, summary: o.summary, calls: 1 })
       }
       const doc = {
         generatedAt: new Date().toISOString(),
-        note: 'Replay against Jira DC REST v2. __TODO_*__ values come from config/jira.instance.ts — run `npm run jira:doctor -- --write` to resolve them.',
+        note: 'Replay against Jira DC REST v2, group by group, seq order inside a group. One Chia change can be several Jira calls. __TODO_*__ values come from config/jira.instance.ts (`npm run jira:doctor -- --write`); WHERE each Chia field lands is config/jira.mapping.ts (GET /api/push/mapping).',
         baseUrlHeaderExample: { authorization: 'Bearer <PAT>', 'content-type': 'application/json' },
         operationCount: ops.length,
+        groupCount: groups.length,
+        groups,
         operations: ops,
+        skipped,
       }
       if (req.query.save === '1') {
         const dir = join(homedir(), 'Downloads')
@@ -849,15 +852,39 @@ export function registerData(app: FastifyInstance) {
         let n = 1
         while (existsSync(file)) file = join(dir, `chia-jira-payloads-${n++}.json`)
         writeFileSync(file, JSON.stringify(doc, null, 2), 'utf8')
-        return { ok: true, path: file, operationCount: ops.length }
+        return { ok: true, path: file, operationCount: ops.length, groupCount: groups.length }
       }
       return doc
     },
   )
 
+  /** Mandatory-at-creation fields per level — mapping flags + admin override. */
+  app.get('/api/required-fields', async () => ({
+    note: 'A row cannot be saved while a required field for its level is empty (400 missing_required). Defaults come from config/jira.mapping.ts `required` flags; PUT /api/admin/required-fields overrides per level at runtime. Inheritable fields (component/sub-component) count as filled when the epic provides them.',
+    requiredFields: Object.fromEntries(['epic', 'feat', 'task', 'subtask'].map((l) => [l, requiredFor(l)])),
+  }))
+
+  /** The effective Chia→Jira field mapping — the integration contract. */
+  app.get('/api/push/mapping', async () => ({
+    file: 'config/jira.mapping.ts',
+    note: 'ONE MAPPING PER ITEM TYPE — EPIC, FEAT, TASK and SUBTASK each carry their own complete rule set (byLevel). Within a type, first matching rule wins (chia key + linkType). Edit the file to retarget a field; the push compiler reads only this mapping. `required: true` makes a field mandatory at creation for that type.',
+    legend: {
+      field: 'native key inside the create/update fields{}',
+      namefield: '{ name: value } wrapper (assignee, priority on DC)',
+      customfield: 'customfield_* id — __TODO_*__ until jira:doctor fills it',
+      label: 'folded into the labels array (template, {value})',
+      comment: 'a SEPARATE POST /issue/{key}/comment call',
+      transition: 'a SEPARATE POST /issue/{key}/transitions call',
+      issuelink: 'a SEPARATE POST /issueLink call',
+      skip: 'stays local to Chia; reason reported in payloads.skipped',
+    },
+    byLevel: MAPPING_BY_LEVEL,
+    rules: MAPPING,
+  }))
+
   /* ---------------- export (§9): the full picture, one row per item ------- */
 
-  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; pinned?: string; save?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; pinned?: string; save?: string } }>(
     '/api/export',
     async (req, reply) => {
       const fmt = (req.query.format ?? 'csv').toLowerCase()
@@ -875,10 +902,12 @@ export function registerData(app: FastifyInstance) {
       const fLabels = (req.query.labels ?? '').split(',').filter(Boolean)
       const fOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const fFeats = (req.query.featIds ?? '').split(',').map(Number).filter((n) => n > 0)
       const tabKeeps = (r: ReturnType<typeof hydrate>): boolean => {
         if (!view) return true
         if (r.level === 'epic' || r.level === 'feat') return false     // boards show tasks
         if (fSheets.length && !fSheets.includes(r.sheetId)) return false
+        if (fFeats.length && !(r.feat && fFeats.includes(r.feat.id))) return false
         if (fLabels.length && !fLabels.some((l) => r.labels.includes(l))) return false
         if (fOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name

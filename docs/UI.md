@@ -5,7 +5,8 @@ One **workbook** holds vertical **sheet tabs**; each sheet is one **EPIC**.
 Inside a sheet: FEAT rows, with TASK and SUBTASK rows beneath them — and the
 app will physically refuse any other nesting.
 
-Open the app at `http://<host>:<port>/app`. Everything except the Admin tab
+Open the app at `http://<host>:<port>/app` — it lands on the **Kanban board**
+(the sheets are one click away in the left rail). Everything except the Admin tab
 is login-free; Admin asks for the credentials set at install
 (default `panacea` / `panacea`).
 
@@ -58,9 +59,12 @@ Overdue rows get a red *date missed* accent; near-due rows a soft warning.
 
 ## Kanban board
 
-Six stage columns of **committed** cards. Controls at the top:
-- **Epics ▾** — checkbox dropdown; any subset. *Uncheck all* genuinely means
-  none (the board goes empty; it never silently falls back to "all").
+Six stage columns of **committed** cards. This is the landing page. Controls
+at the top:
+- **Epics ▾** and **FEATs ▾** — checkbox dropdowns; any subset. *Uncheck all*
+  genuinely means none (the board goes empty; it never silently falls back to
+  "all"). The same FEAT dropdown exists on the Pinned and Commit boards, and
+  per-tab exports honor it.
 - Label / owner filters; all filter choices persist per browser
   (localStorage) — your JAN-2027 view is still the JAN-2027 view tomorrow.
 - **Top items** — the executive story: up to 4 hand-written lines, collapsible,

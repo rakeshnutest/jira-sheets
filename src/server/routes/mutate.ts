@@ -9,6 +9,8 @@ import { recompute } from '../schedule.ts'
 import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
 import { status } from '../jira/credential.ts'
+import { requiredFieldsFor } from '../jira/compile.ts'
+import { MAPPING } from '../../../config/jira.mapping.ts'
 import { log } from '../log.ts'
 
 const LEVELS = ['epic', 'feat', 'task', 'subtask'] as const
@@ -30,6 +32,55 @@ const ALLOWED_CHILDREN: Record<string, readonly string[]> = {
 function workbookOf(sheetId: number) {
   return get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', sheetId)?.workbook_id ?? 0
 }
+/**
+ * Mandatory-at-creation fields for a level (§17.7): the mapping's `required`
+ * flags, unless the admin's runtime override (app_setting required_fields)
+ * replaces that level's list — this varies company to company.
+ */
+export function requiredFor(level: string): string[] {
+  let override: Record<string, string[]> | null = null
+  try {
+    const raw = get<{ value: string }>("SELECT value FROM app_setting WHERE key='required_fields'")?.value
+    if (raw) override = JSON.parse(raw) as Record<string, string[]>
+  } catch { /* malformed override = no override */ }
+  return requiredFieldsFor(level, MAPPING, override).filter((k) => k !== 'summary')
+  // summary is structurally mandatory already (a row cannot exist without one)
+}
+
+/** A required field is satisfied by a provided value, or by inheritance from the epic row. */
+function missingRequired(level: string, sheetId: number, fields: Record<string, unknown>): string[] {
+  const wb = workbookOf(sheetId)
+  const epic = get<{ id: number }>("SELECT id FROM row WHERE sheet_id=? AND level='epic' AND deleted_at IS NULL", sheetId)
+  return requiredFor(level).filter((key) => {
+    const v = fields[key]
+    if (v !== undefined && v !== null && v !== '') return false
+    const fd = get<{ id: number; config: string }>('SELECT id, config FROM field_def WHERE workbook_id=? AND key=?', wb, key)
+    let inherits = false
+    try { inherits = !!(fd && (JSON.parse(fd.config) as { inherit?: boolean }).inherit) } catch { /* bad config = no inherit */ }
+    if (inherits && fd && epic) {
+      const cell = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', epic.id, fd.id)
+      if (cell?.value) return false      // inherited — the epic provides it
+    }
+    return true
+  })
+}
+
+/** Write creation-time field values as dirty cells (same storage as PATCH /api/cells). */
+function writeFields(rowId: number, sheetId: number, fields: Record<string, unknown>): string[] {
+  const unknown: string[] = []
+  for (const [key, v] of Object.entries(fields)) {
+    if (v === undefined || v === null || v === '') continue
+    const fid = fieldId(workbookOf(sheetId), key)
+    if (!fid) { unknown.push(key); continue }
+    run(
+      `INSERT INTO cell (row_id,field_id,value,dirty,rev,updated_at) VALUES (?,?,?,1,1,?)
+       ON CONFLICT(row_id,field_id) DO UPDATE SET value=excluded.value, dirty=1, rev=cell.rev+1, updated_at=excluded.updated_at`,
+      rowId, fid, JSON.stringify(typeof v === 'string' ? { value: v } : v), now(),
+    )
+  }
+  return unknown
+}
+
 function fieldId(workbookId: number, key: string) {
   return get<{ id: number }>('SELECT id FROM field_def WHERE workbook_id=? AND key=?', workbookId, key)?.id
 }
@@ -115,7 +166,7 @@ export function registerMutate(app: FastifyInstance) {
 
   /* ---------------- rows ---------------- */
 
-  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; duration?: number | null; afterRowId?: number } }>(
+  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; duration?: number | null; afterRowId?: number; fields?: Record<string, unknown> } }>(
     '/api/rows',
     async (req, reply) => {
       const { sheetId, level } = req.body ?? {}
@@ -140,6 +191,23 @@ export function registerMutate(app: FastifyInstance) {
             },
           })
         }
+      }
+      // Mandatory fields (company-specific, §17.7): refuse the save while any
+      // required field for this level is empty and not inheritable.
+      const provided = req.body?.fields ?? {}
+      const missing = missingRequired(level, sheetId, provided)
+      if (missing.length) {
+        return reply.code(400).send({
+          error: {
+            code: 'missing_required',
+            message: `Required before a ${level.toUpperCase()} can be saved: ${missing.join(', ')}. Pass them in "fields" (see GET /api/required-fields).`,
+            missing,
+          },
+        })
+      }
+      const unknownKeys = Object.keys(provided).filter((k) => !fieldId(workbookOf(sheetId), k))
+      if (unknownKeys.length) {
+        return reply.code(400).send({ error: { code: 'no_field', message: `No such column(s): ${unknownKeys.join(', ')}`, unknown: unknownKeys } })
       }
       // Fractional index: insert after a sibling without renumbering anything.
       const siblings = all<{ id: number; position: number }>(
@@ -196,6 +264,7 @@ export function registerMutate(app: FastifyInstance) {
           barColor, now(), now(),
         )
         id = get<{ id: number }>('SELECT id FROM row ORDER BY id DESC LIMIT 1')!.id
+        writeFields(id, sheetId, provided)
         renumber(sheetId)
       })
       reschedule(sheetId)
@@ -595,11 +664,30 @@ export function registerMutate(app: FastifyInstance) {
 
   /* ---------------- sheets ---------------- */
 
-  app.post<{ Body: { name: string; epicKey?: string } }>('/api/sheets', async (req, reply) => {
+  app.post<{ Body: { name: string; epicKey?: string; fields?: Record<string, unknown> } }>('/api/sheets', async (req, reply) => {
     const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
     if (!wb) return reply.code(409).send({ error: { code: 'no_workbook', message: 'No workbook yet' } })
     const name = (req.body?.name ?? '').trim()
     if (!name) return reply.code(400).send({ error: { code: 'missing_name', message: 'name is required' } })
+    // Mandatory EPIC fields (§17.7). component/subcomponent are auto-stamped
+    // from connect-time settings, so they count as satisfied when configured.
+    const provided = req.body?.fields ?? {}
+    const stamped = (k: string) =>
+      ['component', 'subcomponent'].includes(k)
+      && !!get<{ value: string }>('SELECT value FROM app_setting WHERE key=?', `default_${k}`)?.value
+    const missing = requiredFor('epic').filter((k) => {
+      const v = provided[k]
+      return (v === undefined || v === null || v === '') && !stamped(k)
+    })
+    if (missing.length) {
+      return reply.code(400).send({
+        error: {
+          code: 'missing_required',
+          message: `Required before an EPIC can be saved: ${missing.join(', ')}. Pass them in "fields" (see GET /api/required-fields).`,
+          missing,
+        },
+      })
+    }
     const code = name.split(/\s+/).map((w) => w[0]).join('').toUpperCase().slice(0, 3) || 'SH'
     let unique = code
     let n = 1
@@ -643,6 +731,7 @@ export function registerMutate(app: FastifyInstance) {
         run('INSERT INTO cell (row_id,field_id,value,dirty,updated_at) VALUES (?,?,?,0,?)',
           epicId, fd.id, JSON.stringify({ id: optId, value: val }), now())
       }
+      writeFields(epicId, sheetId, provided)   // explicit creation fields win over stamps
     })
     return { ok: true, sheetId }
   })

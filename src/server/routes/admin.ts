@@ -249,6 +249,54 @@ export function registerAdmin(app: FastifyInstance) {
 
   /* ---- Labels (§8.8 panel 3) ------------------------------------------- */
 
+  /* ---------------- required fields (§17.7) — company-specific ---------------- */
+
+  app.get('/api/admin/required-fields', { preHandler: requireAdmin }, async () => {
+    const raw = get<{ value: string }>("SELECT value FROM app_setting WHERE key='required_fields'")?.value
+    return {
+      override: raw ? JSON.parse(raw) : null,
+      note: 'PUT { override: { task: ["priority","owner"], … } } — a level listed here REPLACES the mapping defaults for that level; levels not listed keep config/jira.mapping.ts `required` flags. PUT { override: null } clears.',
+    }
+  })
+
+  app.put<{ Body: { override: Record<string, string[]> | null } }>(
+    '/api/admin/required-fields', { preHandler: requireAdmin },
+    async (req, reply) => {
+      const o = req.body?.override ?? null
+      if (o !== null) {
+        if (typeof o !== 'object' || Array.isArray(o)) {
+          return reply.code(400).send({ error: { code: 'bad_shape', message: 'override must be { level: [fieldKey, …] } or null' } })
+        }
+        const LEVELS = ['epic', 'feat', 'task', 'subtask']
+        for (const [level, keys] of Object.entries(o)) {
+          if (!LEVELS.includes(level)) {
+            return reply.code(400).send({ error: { code: 'bad_level', message: `Unknown level "${level}" — one of ${LEVELS.join(', ')}` } })
+          }
+          if (!Array.isArray(keys) || keys.some((k) => typeof k !== 'string')) {
+            return reply.code(400).send({ error: { code: 'bad_keys', message: `"${level}" must map to an array of field keys` } })
+          }
+          const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+          if (wb) {
+            const unknown = keys.filter((k) => k !== 'summary'
+              && !get('SELECT 1 FROM field_def WHERE workbook_id=? AND key=?', wb.id, k))
+            if (unknown.length) {
+              return reply.code(400).send({ error: { code: 'no_field', message: `Unknown field key(s): ${unknown.join(', ')}` } })
+            }
+          }
+        }
+      }
+      if (o === null) run("DELETE FROM app_setting WHERE key='required_fields'")
+      else run(
+        `INSERT INTO app_setting (key,value) VALUES ('required_fields',?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+        JSON.stringify(o),
+      )
+      run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+        'required_fields.set', 'setting', 'required_fields', JSON.stringify(o), now())
+      return { ok: true, override: o }
+    },
+  )
+
   app.get('/api/admin/labels', { preHandler: requireAdmin }, async () =>
     all('SELECT * FROM label_catalog ORDER BY archived_at IS NOT NULL, position'))
 

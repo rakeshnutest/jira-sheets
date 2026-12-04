@@ -73,7 +73,7 @@ So `set_stage {key: "PROJ-460", stage: "done"}` works without ever listing
 rows first. An unknown key returns a readable `isError` result ("Nothing
 matches…"), never a protocol error.
 
-## Tool registry (37 tools)
+## Tool registry (39 tools)
 
 ### Discover
 | Tool | Does |
@@ -122,7 +122,11 @@ FEAT rollup) · `get_story` · `add_story_line` (max 4) · `edit_story_line`
 ### Export / Jira / Git
 `export_data` (json/csv/tsv/md/html; `view=board|pinned|commit` per-tab;
 `save: true` also writes to `~/Downloads` on the host) ·
-`get_jira_payloads` (the local diff as Jira DC REST v2 operations) ·
+`get_jira_payloads` (the local diff compiled into grouped, ordered Jira DC
+REST v2 calls — one Chia change may be several calls — with a skipped-fields
+report) · `get_jira_mapping` (the per-type Chia→Jira field contract) ·
+`get_required_fields` (mandatory-at-creation fields per level; `create_row`
+and `create_sheet` take a `fields` object and are refused without them) ·
 `get_git_status` (fingerprint/expiry only — never the token) · `get_git_commits`
 
 ## What is deliberately NOT exposed

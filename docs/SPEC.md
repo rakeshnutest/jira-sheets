@@ -2443,3 +2443,34 @@ systemd, matching the macOS deployment host. Data lives in `data/`
   **50/50 green** before release.
 - Documentation: `docs/API.md` (full endpoint reference) and `docs/UI.md`
   (per-tab guide).
+
+### 17.7 Jira integration: per-type mapping + push compiler (December 2026)
+
+The Jira write path was redesigned around one principle: **Chia never assumes
+a field exists in Jira.**
+
+- **`config/jira.mapping.ts` — one mapping per item type.** EPIC, FEAT, TASK
+  and SUBTASK each carry their own complete rule set, because the same Chia
+  field lands differently per type (an EPIC design doc → a "Design doc / PRD:"
+  comment; a TASK link → an evidence comment) and mandatory fields differ per
+  type and per company. Target kinds: native `field`, `namefield` ({name}),
+  `customfield` (`__TODO_*__` until `jira:doctor` fills it), `label`
+  (templated fold into labels), `comment`, `transition`, `issuelink`, or
+  `skip` with the reason reported. First matching rule per type wins.
+- **The push compiler** (`src/server/jira/compile.ts`, pure function) expands
+  ONE Chia change into an ORDERED GROUP of Jira DC REST v2 calls: a new task
+  carrying a link is ① `POST /issue` ② `POST /issue/{key}/comment`, same
+  group, explicit `seq`, each op tagged with the Chia fields that produced it.
+  `GET /api/push/payloads` returns `groups` + flat `operations` + a `skipped`
+  report; `GET /api/push/mapping` returns the live contract.
+- **Mandatory fields (company-specific).** A rule's `required: true` makes
+  that field mandatory at creation for its type: `POST /api/rows` (and
+  `POST /api/sheets` for epics) refuses with **400 `missing_required`**
+  until the field arrives in the new `fields` body param. Inheritable fields
+  (component/sub-component) count as satisfied when the EPIC provides them.
+  Admins override per level at runtime via `PUT /api/admin/required-fields`
+  without touching the file; `GET /api/required-fields` and the bootstrap
+  payload expose the effective lists to the UI and MCP.
+- **Boards**: the kanban is now the landing view, and Kanban / Pinned /
+  Commit board gained the same FEATs ▾ checkbox dropdown as the Gantt
+  (`featIds` param, `-1` sentinel, per-tab exports honor it).

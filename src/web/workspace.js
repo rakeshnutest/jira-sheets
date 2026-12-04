@@ -348,7 +348,7 @@ async function boot() {
   S.epicSel = new Set([...S.epicSel].filter((id) => S.boot.sheets.some((x) => x.id === id)))
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
-  await go('sheet')
+  await go('kanban')   // the board is the first thing you see; sheets are one click away
 }
 
 function applyRailCollapse() {
@@ -1773,6 +1773,7 @@ function exportTarget() {
     if (S.filters.labels.size) qs.labels = [...S.filters.labels].join(',')
     if (S.filters.owners.size) qs.owners = [...S.filters.owners].join(',')
     if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
+    if (S.featSel.size) qs.featIds = [...S.featSel].join(',')
     return { qs, what: S.view === 'kanban' ? 'this Kanban (current filters)' : S.view === 'pinned' ? 'the pinned cards' : 'the Commit board' }
   }
   if (S.view === 'gantt' && S.epicSel.size !== 1) {
@@ -1890,6 +1891,7 @@ function epicFilterButton() {
   }
 }
 const epicSelParam = () => (S.epicSel.size ? [...S.epicSel].join(',') : '')
+const featSelParam = () => (S.featSel.size ? [...S.featSel].join(',') : '')
 function epicFilterNode() {
   const o = epicFilterButton()
   const b = el('button', 'tb', o.label)
@@ -1897,7 +1899,7 @@ function epicFilterNode() {
   b.onclick = o.onClick
   return b
 }
-function featFilterNode(feats) {
+function featFilterNode(feats, dest = 'gantt') {
   const sel = S.featSel
   const nf = [...sel].filter((x) => x > 0).length
   const b = el('button', 'tb', sel.has(-1) ? 'FEATs: none ▾' : nf ? `FEATs: ${nf} ▾` : 'FEATs: all ▾')
@@ -1918,13 +1920,13 @@ function featFilterNode(feats) {
         else if (sel.size === 0) { S.featSel = new Set(feats.map((x) => x.id)); S.featSel.delete(f.id) }
         else if (sel.has(f.id)) { sel.delete(f.id); if (sel.size === 0) S.featSel = new Set([-1]) }
         else { sel.add(f.id); if (sel.size === feats.length) sel.clear() }
-        close(); go('gantt')
+        close(); go(dest)
       }
       p.append(btn)
     }
     p.append(el('div', 'sep'))
-    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go('gantt') }
-    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go('gantt') }
+    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go(dest) }
+    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go(dest) }
     p.append(allB, noneB)
   })
   return b
@@ -1940,9 +1942,11 @@ async function viewCommit() {
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.filters.kpis.size) qs.set('kpis', [...S.filters.kpis].join(','))
   if (epicSelParam()) qs.set('sheetIds', epicSelParam())
+  if (featSelParam()) qs.set('featIds', featSelParam())
   const d = await api('/api/commit-board?' + qs)
   topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
     epicFilterButton(),
+    { el: featFilterNode(d.feats ?? [], 'commit') },
     ...jiraButtons({ label: 'Commit board — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
   filterBar(d.shown, d.total, ['labels', 'owners', 'kpis'])
@@ -2095,6 +2099,7 @@ async function viewKanban(opts = {}) {
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (epicSelParam()) qs.set('sheetIds', epicSelParam())
+  if (featSelParam()) qs.set('featIds', featSelParam())
   const d = await api('/api/board?' + qs)
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
@@ -2104,6 +2109,7 @@ async function viewKanban(opts = {}) {
       : epicSelLabel() + ' · committed work only') },
     'spacer',
     epicFilterButton(),
+    { el: featFilterNode(d.feats ?? [], pinnedBoard ? 'pinned' : 'kanban') },
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
       title: 'One click: marks every current comment as seen. Nothing is deleted — rows commented on afterwards get their ✓ back.',
       onClick: async () => {

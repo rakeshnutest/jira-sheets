@@ -49,7 +49,9 @@ check() { # check <label> <needle>
 echo "UI smoke on port $PORT:"
 check "brand"             'Chia'
 check "sheet rail"        'Unified Auth'
-check "grid rendered"     'class="grid'
+check "kanban is landing" 'committed work only'
+check "board rendered"    'class="col'
+check "feat filter"       'FEATs:'
 check "kanban nav"        'Kanban'
 check "commit board nav"  'Commit board'
 check "gantt nav"         'Gantt'

@@ -102,8 +102,12 @@ export function buildTools(call: Call): Record<string, Tool> {
     /* ---------- sheets ---------- */
     create_sheet: {
       description: 'Create a sheet (a new EPIC). It is born with its EPIC row and inherits the configured component/sub-component.',
-      inputSchema: obj({ name: str('Epic name'), epicKey: str('Existing Jira epic key to attach (optional)') }, ['name']),
-      run: (a) => call('POST', '/api/sheets', { name: a['name'], epicKey: a['epicKey'] }),
+      inputSchema: obj({
+        name: str('Epic name'),
+        epicKey: str('Existing Jira epic key to attach (optional)'),
+        fields: { type: 'object', description: 'Creation-time column values, e.g. {"priority":"High","owner":{"name":"asharma"}}. Fields marked required for this level MUST be here or the save is refused (see get_required_fields)', additionalProperties: true },
+      }, ['name']),
+      run: (a) => call('POST', '/api/sheets', { name: a['name'], epicKey: a['epicKey'], fields: a['fields'] }),
     },
     rename_sheet: {
       description: 'Rename a sheet (the epic keeps its rows, serials and colors).',
@@ -127,13 +131,21 @@ export function buildTools(call: Call): Record<string, Tool> {
         summary: str('Row summary'),
         description: str('Optional description'),
         duration: num('Working days (tasks/subtasks only; default 5)'),
+        fields: { type: 'object', description: 'Creation-time column values, e.g. {"priority":"High","owner":{"name":"asharma"}}. Fields marked required for this level MUST be here or the save is refused (see get_required_fields)', additionalProperties: true },
       }, ['level', 'summary']),
-      run: async (a) => call('POST', '/api/rows', {
-        sheetId: await sheetId(a),
-        level: a['level'],
-        parentRowId: await rowId(a, 'parentRowId', 'parentKey'),
-        summary: a['summary'], description: a['description'], duration: a['duration'],
-      }),
+      run: async (a) => {
+        // Sheet is derivable from the parent key when not given explicitly.
+        const sid = (a['sheetId'] != null || a['key']) ? await sheetId(a)
+          : a['parentKey'] ? (await resolve(a['parentKey'])).sheetId
+          : await sheetId(a) // throws with the helpful message
+        return call('POST', '/api/rows', {
+          sheetId: sid,
+          level: a['level'],
+          parentRowId: await rowId(a, 'parentRowId', 'parentKey'),
+          summary: a['summary'], description: a['description'], duration: a['duration'],
+          fields: a['fields'],
+        })
+      },
     },
     delete_row: {
       description: 'Soft-delete a row (restorable in the database).',
@@ -152,7 +164,7 @@ export function buildTools(call: Call): Record<string, Tool> {
         fieldKey: str('Field key, e.g. priority, owner, co_owner, reviewer, component, subcomponent, kpi_alignment, or a custom field key'),
         value: { description: 'New value; null to clear (inheritance resumes)' },
       }, ['fieldKey']),
-      run: async (a) => call('PATCH', '/api/cells', { rowId: await rowId(a), fieldKey: a['fieldKey'], value: a['value'] ?? null }),
+      run: async (a) => call('PATCH', '/api/cells', { rowId: await rowId(a), key: a['fieldKey'], value: a['value'] ?? null }),
     },
     set_stage: {
       description: 'Move a row through the pipeline (to_start → in_progress → done → testing_pending → testing_done → automation_done). "done" is close-gated (add_link first) and returns a spawn offer for Testing/Automation follow-ups.',
@@ -288,19 +300,24 @@ export function buildTools(call: Call): Record<string, Tool> {
       description: 'Kanban board (committed work in six stage columns) or the Pinned board. sheetIds "-1" means explicitly none.',
       inputSchema: obj({
         sheetIds: str('Comma-separated sheet ids; empty = all; -1 = none'),
+        featIds: str('Comma-separated FEAT row ids; -1 = none (feat list comes in the board response)'),
         labels: str('Comma-separated labels'),
         owners: str('Comma-separated owners'),
         pinned: bool('true for the Pinned board'),
       }),
       run: (a) => call('GET', '/api/board' + qs({
-        sheetIds: a['sheetIds'], labels: a['labels'], owners: a['owners'],
+        sheetIds: a['sheetIds'], featIds: a['featIds'], labels: a['labels'], owners: a['owners'],
         pinned: a['pinned'] ? 1 : undefined,
       })),
     },
     get_commit_board: {
       description: 'Commit triage board: Undecided / Deferred / Committed lanes, grouped by epic.',
-      inputSchema: obj({ sheetIds: str('Comma-separated sheet ids; -1 = none'), labels: str('Comma-separated labels') }),
-      run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], labels: a['labels'] })),
+      inputSchema: obj({
+        sheetIds: str('Comma-separated sheet ids; -1 = none'),
+        featIds: str('Comma-separated FEAT row ids; -1 = none'),
+        labels: str('Comma-separated labels'),
+      }),
+      run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], featIds: a['featIds'], labels: a['labels'] })),
     },
     get_gantt: {
       description: 'Gantt data. scope=sheet for one epic’s full task tree (give sheetId or key); scope=global for the cross-epic FEAT rollup (task deps lifted to FEATs, "via task").',
@@ -355,6 +372,16 @@ export function buildTools(call: Call): Record<string, Tool> {
       description: 'The whole local diff as ready-to-send Jira Data Center REST v2 JSON operations (method/path/body each; unresolved instance config appears as __TODO_*__ placeholders).',
       inputSchema: obj({ save: bool('Also write the JSON into ~/Downloads on the server host') }),
       run: (a) => call('GET', '/api/push/payloads' + qs({ save: a['save'] ? 1 : undefined })),
+    },
+    get_jira_mapping: {
+      description: 'The Chia→Jira field-mapping contract (config/jira.mapping.ts): where every Chia field lands in Jira (native field, custom field, label, comment, transition, issue link, or skip-with-reason), including required flags. One Chia change can expand to several Jira calls.',
+      inputSchema: obj({}),
+      run: () => call('GET', '/api/push/mapping'),
+    },
+    get_required_fields: {
+      description: 'Mandatory-at-creation fields per level (epic/feat/task/subtask) — company-specific, from the mapping plus the admin runtime override. A create without them is refused (missing_required).',
+      inputSchema: obj({}),
+      run: () => call('GET', '/api/required-fields'),
     },
     get_git_status: {
       description: 'GitHub integration state: configured?, token fingerprint and expiry (never the token), watched repos.',

@@ -121,7 +121,12 @@ marks the predecessor that actually sets the date when there are several
 ## Rows
 
 ### `POST /api/rows`
-Body `{ sheetId, level, parentRowId, summary, description?, duration?, afterRowId? }`.
+Body `{ sheetId, level, parentRowId, summary, description?, duration?, afterRowId?, fields? }`.
+`fields` is a `{ key: value }` map of creation-time column values
+(`{"priority":"High","owner":{"name":"asharma"}}`) — **fields marked required
+for this level must be present or the save is refused with 400
+`missing_required` (listing exactly what is missing)**. Inheritable fields
+count as filled when the epic provides them; unknown keys → 400 `no_field`.
 Rules enforced here, not just in the UI:
 - `level` must be `epic|feat|task|subtask` → else **400**
 - non-epic without `parentRowId` → **400 missing_parent**
@@ -227,13 +232,15 @@ Kanban: six stage columns `{ id, label, rows: [card…] }`. Only **committed**
 rows (that is the board's reason to exist — there is no "show everything"
 escape hatch). Query params:
 - `sheetIds=41,44` — any checked subset of epics; empty = all; **`-1` = explicitly none** (the "Uncheck all" sentinel — returns empty columns rather than falling back to "all")
+- `featIds=12,15` — same semantics for FEATs (`-1` = none); the response's `feats` array feeds the dropdown
 - `labels=JAN-2027,...`, `owners=ana,...` — OR within a filter, AND across filters
 - `pinned=1` — the Pinned board: hand-picked cards regardless of commit state.
 
 ### `GET /api/commit-board`
 Tri-state triage: columns `undecided | deferred | committed`, each grouped by
 epic: `{ id, label, count, groups: [{ sheetId, name, epicKey, rows }] }`.
-Same `sheetIds` / `labels` / `owners` / `kpis` params, same `-1` sentinel.
+Same `sheetIds` / `featIds` / `labels` / `owners` / `kpis` params, same `-1`
+sentinel; also returns `feats` for the dropdown.
 
 ### `GET /api/gantt`
 Params: `scope=sheet&sheetId=41&pull=all` (single-epic full tree) or
@@ -261,7 +268,8 @@ Params:
 - `format=csv|tsv|json|md|html` (default csv)
 - `scope=sheet&sheetId=41` or `scope=workbook`
 - `view=board|pinned|commit` — **per-tab export**: reproduces exactly what
-  that tab shows (same filters, plus a `Board column` field)
+  that tab shows (same filters — `sheetIds`, `featIds`, `labels`, `owners` —
+  plus a `Board column` field)
 - `save=1` — the server also writes the file into `~/Downloads` and returns
   the absolute path (for environments where browser downloads are hijacked)
 
@@ -274,12 +282,45 @@ status/count and **full comment text** — plus every admin-added column, with
 inherited values marked.
 
 ### `GET /api/push/payloads`
-The whole local diff as ready-to-send **Jira Data Center REST v2 JSON**:
-`[{ kind, method, path: "/rest/api/2/…", body }]` per operation (create issue,
-update summary/description, transition, comment, labels). Instance-specific
-ids that are not configured yet appear as `__TODO_*__` placeholders
-(`npm run jira:doctor` lists what is unresolved). `?save=1` writes the JSON to
-`~/Downloads`.
+The whole local diff compiled into **grouped, ordered Jira DC REST v2 calls**
+by the mapping-driven push compiler. One Chia change can be several Jira
+calls — a new task carrying a link is ① `POST /issue` ② `POST
+/issue/{key}/comment` — so the response makes the expansion explicit:
+
+```json
+{
+  "groups":     [{ "group": "row:7", "rowId": 7, "key": null, "summary": "…", "calls": 2 }],
+  "operations": [{ "group": "row:7", "seq": 1, "op": "create", "chiaFields": ["summary","owner"],
+                   "method": "POST", "path": "/rest/api/2/issue", "body": { "fields": {…} } },
+                 { "group": "row:7", "seq": 2, "op": "comment", "chiaFields": ["links(pr)"],
+                   "method": "POST", "path": "/rest/api/2/issue/{createdKey}/comment",
+                   "body": { "body": "pr: https://… — title" } }],
+  "skipped":    [{ "rowId": 7, "chia": "predecessors", "reason": "Jira links cannot express SS/FF/SF…" }]
+}
+```
+
+Replay group by group, `seq` order inside a group; `{createdKey}` means "the
+key returned by this group's create call". `__TODO_*__` ids come from
+`config/jira.instance.ts`; WHERE each Chia field lands comes from
+`config/jira.mapping.ts`. `?save=1` writes the JSON to `~/Downloads`;
+`?rowId=`/`?sheetId=` narrow the diff.
+
+### `GET /api/push/mapping`
+The Chia→Jira field-mapping contract: **one mapping per item type** (`byLevel`:
+epic/feat/task/subtask each with their own complete rule set), plus the
+flattened `rules` and a `legend` of target kinds (field / namefield /
+customfield / label / comment / transition / issuelink / skip). Edit
+`config/jira.mapping.ts` to retarget a field — the compiler reads only this.
+
+### `GET /api/required-fields`
+Mandatory-at-creation fields per level — company-specific: the mapping's
+`required` flags unless the admin override replaces a level. The bootstrap
+payload carries the same `requiredFields` for the UI.
+
+### `PUT /api/admin/required-fields` (admin)
+`{ "override": { "task": ["priority","owner"] } }` — the listed level REPLACES
+its mapping defaults; other levels keep theirs; `{ "override": null }` clears.
+Levels and field keys are validated.
 
 ### `POST /api/push`, `POST /api/push/apply`, `POST /api/pull`
 Demo-mode simulation of applying/pulling; in a connected install these walk

@@ -384,8 +384,16 @@ tr.overdue td.mono{color:var(--blocked-fg)}
 .tb.danger:hover{background:var(--blocked-br);color:#fff;border-color:transparent}
 .empty{padding:34px;text-align:center;color:var(--fg-mute);font-size:13px}
 
-/* ---------- Kanban dashboard strip ---------- */
-.dashstrip{display:flex;gap:8px;flex-wrap:wrap;padding:8px 12px 2px}
+/* ---------- Kanban dashboard strip ----------
+   Same boxed chrome as the Top items strip above it, so the two collapsed
+   headers sit flush and read as siblings. */
+.dashwrap{flex:none;margin:8px 13px 0;border:1px solid var(--border);border-radius:9px;
+  background:var(--bg-sub);padding:9px 12px}
+.dashwrap.collapsed{padding:6px 12px}
+.dash-head{display:flex;gap:8px;align-items:center;cursor:pointer}
+.dash-head .ti-peek{font-style:normal}
+.dashstrip{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.dashwrap.collapsed .dashstrip{display:none}
 .dtile{background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--border);
   border-radius:8px;padding:6px 14px 7px;min-width:84px;text-align:center}
 .dtile .dnum{font-size:20px;font-weight:700;line-height:1.2;font-variant-numeric:tabular-nums}
@@ -394,8 +402,3 @@ tr.overdue td.mono{color:var(--blocked-fg)}
 .dt-bad{border-top-color:var(--blocked-br)}
 .dt-bad .dnum{color:var(--blocked-br)}
 .dt-warn{border-top-color:#d4a72c}
-.dashwrap{padding:0}
-.dash-head{display:flex;align-items:center;gap:8px;padding:6px 12px 0;cursor:pointer;font-size:12px}
-.dashwrap.collapsed .dash-head{padding-bottom:6px}
-.dash-head .ti-peek{opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dashwrap .dashstrip{padding-top:4px}

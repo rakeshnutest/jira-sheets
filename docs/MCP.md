@@ -58,11 +58,27 @@ spawn the follow-ups"*.
   human-readable message (e.g. the nesting rule or the named dependency
   cycle) — never as protocol errors, so the model can read and react.
 
-## Tool registry (36 tools)
+## Addressing by Jira key
+
+Every tool that targets a row or sheet accepts a **Jira key instead of an
+internal id** — resolved case-insensitively through `GET /api/resolve`:
+
+- rows: `key` (issue key, e.g. `PROJ-460`) anywhere a `rowId` is accepted;
+  `parentKey` on `create_row`; `succKey`/`predKey` on `add_dependency`
+- sheets: `key` takes an epic issue key (`PROJ-450`), a sheet short code
+  (`UA`) or the sheet name (`Unified Auth`) anywhere a `sheetId` is accepted
+- `resolve_key` shows what any key points at (kind, ids, level, summary)
+
+So `set_stage {key: "PROJ-460", stage: "done"}` works without ever listing
+rows first. An unknown key returns a readable `isError` result ("Nothing
+matches…"), never a protocol error.
+
+## Tool registry (37 tools)
 
 ### Discover
 | Tool | Does |
 |---|---|
+| `resolve_key` | What does `PROJ-460` / `UA` / a sheet name point at? → kind, ids, level, summary |
 | `list_sheets` | Sheets (epics), stage pipeline, people, label catalog, KPIs, custom fields, nesting rules — the starting point |
 | `get_rows` | Fully hydrated row tree of one sheet (stages, tri-state commit, dates, predecessors with the driving one flagged, labels, comment status, overdue flags, inheritance) |
 | `get_close_gate` | May this row be marked Done? Each gate rule's pass/fail |

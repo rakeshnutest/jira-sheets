@@ -30,9 +30,16 @@ Self-describing endpoint index, grouped exactly like this document.
 
 ### `POST /mcp`
 Model Context Protocol endpoint (streamable-HTTP, stateless): POST JSON-RPC
-2.0 messages, get `application/json` back (notifications → 202). 36 typed
-tools covering this whole API — see **[docs/MCP.md](MCP.md)**. A stdio twin
-runs with `npm run mcp`.
+2.0 messages, get `application/json` back (notifications → 202). 37 typed
+tools covering this whole API, all addressable by **Jira key** (`key`,
+`parentKey`, `succKey`/`predKey`) as well as by id — see
+**[docs/MCP.md](MCP.md)**. A stdio twin runs with `npm run mcp`.
+
+### `GET /api/resolve?key=…`
+Resolve a Jira issue key (`PROJ-460`), sheet short code (`UA`) or sheet/epic
+name — case-insensitive — to local ids:
+`{ kind: "row"|"sheet", rowId, sheetId, level, summary, issueKey }`.
+404 with a readable message when nothing matches.
 
 ### `GET /api/app/bootstrap`
 Everything the SPA needs to boot in one call:

@@ -7,6 +7,11 @@
  * through an injected `call` so the stdio server can use fetch while the
  * in-process endpoint uses Fastify's inject (no network hop).
  *
+ * Rows and sheets can be addressed by **Jira key** everywhere: every tool
+ * that takes a rowId also takes `key` (an issue key like PROJ-460), and
+ * every sheet parameter also accepts an epic key, sheet short code or sheet
+ * name — resolved through GET /api/resolve. Ids never have to leave the app.
+ *
  * Deliberately absent: admin mutations (KPIs, label catalog, people, fields,
  * calendars, token rotation). Those live behind the admin session — the one
  * enforced auth boundary in the app — and the MCP surface is unauthenticated
@@ -27,14 +32,52 @@ const str = (description: string, extra: Record<string, unknown> = {}) => ({ typ
 const num = (description: string) => ({ type: 'number', description })
 const bool = (description: string) => ({ type: 'boolean', description })
 
+/** Row reference: internal id or Jira issue key — one of the two is required. */
+const rowRef = {
+  rowId: num('Row id (alternative to key)'),
+  key: str('Jira issue key, e.g. PROJ-460 (alternative to rowId)'),
+}
+/** Sheet reference: internal id, or epic issue key / sheet short code / sheet name. */
+const sheetRef = {
+  sheetId: num('Sheet id (alternative to key)'),
+  key: str('Epic issue key (PROJ-450), sheet short code (UA) or sheet name (alternative to sheetId)'),
+}
+
 const qs = (pairs: Record<string, unknown>) => {
   const p = Object.entries(pairs).filter(([, v]) => v !== undefined && v !== null && v !== '')
   return p.length ? '?' + p.map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&') : ''
 }
 
+type Resolved = { kind: 'row' | 'sheet'; rowId: number | null; sheetId: number; level: string; summary: string; issueKey: string | null }
+
 export function buildTools(call: Call): Record<string, Tool> {
+  const resolve = (key: unknown) =>
+    call('GET', `/api/resolve?key=${encodeURIComponent(String(key))}`) as Promise<Resolved>
+
+  /** Row id from {rowId | key}; `field`/`keyField` support alternate names (succRowId/succKey…). */
+  const rowId = async (a: Record<string, unknown>, field = 'rowId', keyField = 'key'): Promise<number> => {
+    if (a[field] != null) return Number(a[field])
+    if (a[keyField]) {
+      const r = await resolve(a[keyField])
+      if (r.rowId == null) throw new Error(`"${a[keyField]}" resolves to a sheet with no epic row`)
+      return r.rowId
+    }
+    throw new Error(`Give ${field}, or ${keyField} (a Jira issue key like PROJ-460)`)
+  }
+
+  const sheetId = async (a: Record<string, unknown>): Promise<number> => {
+    if (a['sheetId'] != null) return Number(a['sheetId'])
+    if (a['key']) return (await resolve(a['key'])).sheetId
+    throw new Error('Give sheetId, or key (an epic issue key, sheet short code or sheet name)')
+  }
+
   return {
     /* ---------- discover ---------- */
+    resolve_key: {
+      description: 'Resolve a Jira issue key (PROJ-460), sheet short code (UA) or sheet/epic name to its row/sheet ids, level and summary. Case-insensitive. Other tools accept keys directly, so this is mainly for checking what a key points at.',
+      inputSchema: obj({ key: str('Issue key, sheet short code or sheet name') }, ['key']),
+      run: (a) => resolve(a['key']),
+    },
     list_sheets: {
       description: 'List every sheet (one sheet = one EPIC) plus the stage pipeline, people, label catalog, KPIs, custom fields and the nesting rules. Start here.',
       inputSchema: obj({}),
@@ -42,18 +85,18 @@ export function buildTools(call: Call): Record<string, Tool> {
     },
     get_rows: {
       description: 'Full hydrated row tree of one sheet: levels, stages, tri-state commit, dates, predecessors (the driving one flagged), labels, comment status, overdue flags, inherited component values.',
-      inputSchema: obj({ sheetId: num('Sheet id from list_sheets') }, ['sheetId']),
-      run: (a) => call('GET', `/api/sheets/${a['sheetId']}/rows`),
+      inputSchema: obj(sheetRef),
+      run: async (a) => call('GET', `/api/sheets/${await sheetId(a)}/rows`),
     },
     get_close_gate: {
       description: 'Check whether a row may be marked Done: needs one code link (gerrit/commit/pr) or a design link. Returns each rule’s pass/fail.',
-      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
-      run: (a) => call('GET', `/api/rows/${a['rowId']}/close-gate`),
+      inputSchema: obj(rowRef),
+      run: async (a) => call('GET', `/api/rows/${await rowId(a)}/close-gate`),
     },
     get_predecessor_candidates: {
       description: 'Rows a given row may depend on, grouped (same FEAT / same EPIC / other epics). Ancestors and descendants are pre-excluded.',
-      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
-      run: (a) => call('GET', `/api/rows/${a['rowId']}/predecessor-candidates`),
+      inputSchema: obj(rowRef),
+      run: async (a) => call('GET', `/api/rows/${await rowId(a)}/predecessor-candidates`),
     },
 
     /* ---------- sheets ---------- */
@@ -64,134 +107,140 @@ export function buildTools(call: Call): Record<string, Tool> {
     },
     rename_sheet: {
       description: 'Rename a sheet (the epic keeps its rows, serials and colors).',
-      inputSchema: obj({ sheetId: num('Sheet id'), name: str('New name') }, ['sheetId', 'name']),
-      run: (a) => call('PATCH', `/api/sheets/${a['sheetId']}`, { name: a['name'] }),
+      inputSchema: obj({ ...sheetRef, name: str('New name') }, ['name']),
+      run: async (a) => call('PATCH', `/api/sheets/${await sheetId(a)}`, { name: a['name'] }),
     },
     delete_sheet: {
       description: 'Archive a sheet and everything in it.',
-      inputSchema: obj({ sheetId: num('Sheet id') }, ['sheetId']),
-      run: (a) => call('DELETE', `/api/sheets/${a['sheetId']}`),
+      inputSchema: obj(sheetRef),
+      run: async (a) => call('DELETE', `/api/sheets/${await sheetId(a)}`),
     },
 
     /* ---------- rows ---------- */
     create_row: {
-      description: 'Create a row. Nesting law (server-enforced): EPIC→FEAT only, FEAT→TASK/SUBTASK, TASK→SUBTASK. FEATs take no duration (they roll up from children).',
+      description: 'Create a row. Nesting law (server-enforced): EPIC→FEAT only, FEAT→TASK/SUBTASK, TASK→SUBTASK. FEATs take no duration (they roll up from children). Parent can be given as parentRowId or parentKey (Jira issue key); sheet as sheetId or key.',
       inputSchema: obj({
-        sheetId: num('Sheet id'),
+        ...sheetRef,
         level: str('Row level', { enum: ['feat', 'task', 'subtask'] }),
-        parentRowId: num('Parent row id (the EPIC row for a FEAT, a FEAT for a task…)'),
+        parentRowId: num('Parent row id (alternative to parentKey)'),
+        parentKey: str('Parent Jira issue key, e.g. the FEAT’s key (alternative to parentRowId)'),
         summary: str('Row summary'),
         description: str('Optional description'),
         duration: num('Working days (tasks/subtasks only; default 5)'),
-      }, ['sheetId', 'level', 'parentRowId', 'summary']),
-      run: (a) => call('POST', '/api/rows', a),
+      }, ['level', 'summary']),
+      run: async (a) => call('POST', '/api/rows', {
+        sheetId: await sheetId(a),
+        level: a['level'],
+        parentRowId: await rowId(a, 'parentRowId', 'parentKey'),
+        summary: a['summary'], description: a['description'], duration: a['duration'],
+      }),
     },
     delete_row: {
       description: 'Soft-delete a row (restorable in the database).',
-      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
-      run: (a) => call('DELETE', `/api/rows/${a['rowId']}`),
+      inputSchema: obj(rowRef),
+      run: async (a) => call('DELETE', `/api/rows/${await rowId(a)}`),
     },
     update_text: {
       description: 'Update a row’s summary and/or description.',
-      inputSchema: obj({ rowId: num('Row id'), summary: str('New summary'), description: str('New description') }, ['rowId']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/text`, { summary: a['summary'], description: a['description'] }),
+      inputSchema: obj({ ...rowRef, summary: str('New summary'), description: str('New description') }),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/text`, { summary: a['summary'], description: a['description'] }),
     },
     update_cell: {
       description: 'Set any column value on a row (priority, owner, component, KPI, custom fields…). null clears the cell so sheet/epic-level inheritance resumes.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         fieldKey: str('Field key, e.g. priority, owner, co_owner, reviewer, component, subcomponent, kpi_alignment, or a custom field key'),
         value: { description: 'New value; null to clear (inheritance resumes)' },
-      }, ['rowId', 'fieldKey']),
-      run: (a) => call('PATCH', '/api/cells', { rowId: a['rowId'], fieldKey: a['fieldKey'], value: a['value'] ?? null }),
+      }, ['fieldKey']),
+      run: async (a) => call('PATCH', '/api/cells', { rowId: await rowId(a), fieldKey: a['fieldKey'], value: a['value'] ?? null }),
     },
     set_stage: {
       description: 'Move a row through the pipeline (to_start → in_progress → done → testing_pending → testing_done → automation_done). "done" is close-gated (add_link first) and returns a spawn offer for Testing/Automation follow-ups.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         stage: str('Target stage', { enum: ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] }),
         override: bool('Bypass the close gate (explicit override)'),
-      }, ['rowId', 'stage']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/stage`, { stage: a['stage'], override: a['override'] }),
+      }, ['stage']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/stage`, { stage: a['stage'], override: a['override'] }),
     },
     set_commit: {
       description: 'Tri-state commit: committed (reaches the kanban board), deferred, or blank (undecided). Only committed rows appear on the kanban.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         state: str('Commit state', { enum: ['committed', 'deferred', 'blank'] }),
-      }, ['rowId', 'state']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/commit`,
+      }, ['state']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/commit`,
         { committed: a['state'] === 'committed' ? true : a['state'] === 'deferred' ? false : null }),
     },
     set_blocked: {
       description: 'Mark/unmark a row blocked (red state everywhere it appears).',
-      inputSchema: obj({ rowId: num('Row id'), blocked: bool('true to block') }, ['rowId', 'blocked']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/blocked`, { blocked: a['blocked'] }),
+      inputSchema: obj({ ...rowRef, blocked: bool('true to block') }, ['blocked']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/blocked`, { blocked: a['blocked'] }),
     },
     pin_row: {
       description: 'Pin/unpin a card. Pinned cards float and populate the Pinned board regardless of commit state.',
-      inputSchema: obj({ rowId: num('Row id'), pinned: bool('true to pin') }, ['rowId', 'pinned']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/pin`, { pinned: a['pinned'] }),
+      inputSchema: obj({ ...rowRef, pinned: bool('true to pin') }, ['pinned']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/pin`, { pinned: a['pinned'] }),
     },
     set_labels: {
       description: 'Add/remove labels on a row. Labels must exist in the admin catalog (e.g. JAN-2027); offenders are reported in `rejected`, not applied.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         add: { type: 'array', items: { type: 'string' }, description: 'Labels to add' },
         remove: { type: 'array', items: { type: 'string' }, description: 'Labels to remove' },
-      }, ['rowId']),
-      run: (a) => call('PATCH', `/api/rows/${a['rowId']}/labels`, { add: a['add'] ?? [], remove: a['remove'] ?? [] }),
+      }),
+      run: async (a) => call('PATCH', `/api/rows/${await rowId(a)}/labels`, { add: a['add'] ?? [], remove: a['remove'] ?? [] }),
     },
     add_link: {
       description: 'Attach evidence to a row — the Done close gate needs a gerrit/commit/pr or design link.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         type: str('Link type', { enum: ['gerrit', 'commit', 'pr', 'design', 'other'] }),
         url: str('http(s) URL'),
         title: str('Optional title'),
-      }, ['rowId', 'type', 'url']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/links`, { type: a['type'], url: a['url'], title: a['title'] }),
+      }, ['type', 'url']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/links`, { type: a['type'], url: a['url'], title: a['title'] }),
     },
     spawn_followups: {
       description: 'Create the Testing and/or Automation follow-up tickets for a Done row. Idempotent — the spawn ledger reports duplicates as skipped.',
       inputSchema: obj({
-        rowId: num('Source row id'),
+        ...rowRef,
         testingSummary: str('Summary for the Testing ticket (omit to skip it)'),
         automationSummary: str('Summary for the Automation ticket (omit to skip it)'),
-      }, ['rowId']),
-      run: (a) => {
+      }),
+      run: async (a) => {
         const templates: unknown[] = []
         if (a['testingSummary']) templates.push({ id: 'testing', summary: a['testingSummary'] })
         if (a['automationSummary']) templates.push({ id: 'automation', summary: a['automationSummary'] })
         if (!templates.length) throw new Error('Give testingSummary and/or automationSummary')
-        return call('POST', `/api/rows/${a['rowId']}/spawn`, { templates })
+        return call('POST', `/api/rows/${await rowId(a)}/spawn`, { templates })
       },
     },
     skip_followups: {
       description: 'Record that Testing/Automation follow-ups are deliberately not wanted for a row, so the offer stops reappearing.',
       inputSchema: obj({
-        rowId: num('Source row id'),
+        ...rowRef,
         templates: { type: 'array', items: { type: 'string', enum: ['testing', 'automation'] }, description: 'Which to skip' },
-      }, ['rowId', 'templates']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/spawn-skip`, { templates: a['templates'] }),
+      }, ['templates']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/spawn-skip`, { templates: a['templates'] }),
     },
 
     /* ---------- comments / standup ---------- */
     add_comment: {
       description: 'Comment on a row. Always authored as the Jira service-token account (Jira DC attributes REST calls to the PAT user).',
-      inputSchema: obj({ rowId: num('Row id'), body: str('Comment text') }, ['rowId', 'body']),
-      run: (a) => call('POST', `/api/rows/${a['rowId']}/comments`, { body: a['body'] }),
+      inputSchema: obj({ ...rowRef, body: str('Comment text') }, ['body']),
+      run: async (a) => call('POST', `/api/rows/${await rowId(a)}/comments`, { body: a['body'] }),
     },
     get_comments: {
       description: 'Read a row’s comments, newest first.',
-      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
-      run: (a) => call('GET', `/api/rows/${a['rowId']}/comments`),
+      inputSchema: obj(rowRef),
+      run: async (a) => call('GET', `/api/rows/${await rowId(a)}/comments`),
     },
     clear_comment_status: {
-      description: 'Standup tick: mark existing comments "seen" (never deletes — rows commented afterwards show as updated). One sheet, or every sheet when sheetId is omitted.',
-      inputSchema: obj({ sheetId: num('Sheet id (omit for all sheets)') }),
-      run: (a) => a['sheetId'] != null
-        ? call('POST', `/api/sheets/${a['sheetId']}/comments/clear-status`)
+      description: 'Standup tick: mark existing comments "seen" (never deletes — rows commented afterwards show as updated). One sheet (sheetId or key), or every sheet when both are omitted.',
+      inputSchema: obj(sheetRef),
+      run: async (a) => (a['sheetId'] != null || a['key'])
+        ? call('POST', `/api/sheets/${await sheetId(a)}/comments/clear-status`)
         : call('POST', '/api/comments/clear-status'),
     },
 
@@ -199,23 +248,29 @@ export function buildTools(call: Call): Record<string, Tool> {
     set_schedule: {
       description: 'Edit dates. Inclusive working-day math (Mon + 5d = Fri); setting end with start derives duration; weekends/holidays are skipped automatically.',
       inputSchema: obj({
-        rowId: num('Row id'),
+        ...rowRef,
         start: str('YYYY-MM-DD'),
         end: str('YYYY-MM-DD'),
         duration: num('Working days'),
-      }, ['rowId']),
-      run: (a) => call('PATCH', `/api/rows/${a['rowId']}/schedule`,
+      }),
+      run: async (a) => call('PATCH', `/api/rows/${await rowId(a)}/schedule`,
         { start: a['start'], end: a['end'], duration: a['duration'] }),
     },
     add_dependency: {
-      description: 'Smartsheet-style predecessor: implicit FS on the predecessor’s END date; with several predecessors the LATEST drives the start. Cycles and ancestor/descendant links are refused before any write, with the loop named.',
+      description: 'Smartsheet-style predecessor: implicit FS on the predecessor’s END date; with several predecessors the LATEST drives the start. Cycles and ancestor/descendant links are refused before any write, with the loop named. Rows can be given as ids or Jira keys.',
       inputSchema: obj({
-        succRowId: num('Successor row id'),
-        predRowId: num('Predecessor row id'),
+        succRowId: num('Successor row id (alternative to succKey)'),
+        succKey: str('Successor Jira issue key (alternative to succRowId)'),
+        predRowId: num('Predecessor row id (alternative to predKey)'),
+        predKey: str('Predecessor Jira issue key (alternative to predRowId)'),
         type: str('Dependency type (default FS)', { enum: ['FS', 'SS', 'FF', 'SF'] }),
         lag: num('Lag in working days'),
-      }, ['succRowId', 'predRowId']),
-      run: (a) => call('POST', '/api/dependencies', a),
+      }),
+      run: async (a) => call('POST', '/api/dependencies', {
+        succRowId: await rowId(a, 'succRowId', 'succKey'),
+        predRowId: await rowId(a, 'predRowId', 'predKey'),
+        type: a['type'], lag: a['lag'],
+      }),
     },
     remove_dependency: {
       description: 'Remove a dependency by its id (each entry in a row’s predecessors[] carries it).',
@@ -248,18 +303,19 @@ export function buildTools(call: Call): Record<string, Tool> {
       run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], labels: a['labels'] })),
     },
     get_gantt: {
-      description: 'Gantt data. scope=sheet for one epic’s full task tree; scope=global for the cross-epic FEAT rollup (task deps lifted to FEATs, "via task").',
+      description: 'Gantt data. scope=sheet for one epic’s full task tree (give sheetId or key); scope=global for the cross-epic FEAT rollup (task deps lifted to FEATs, "via task").',
       inputSchema: obj({
         scope: str('sheet | global', { enum: ['sheet', 'global'] }),
-        sheetId: num('Required when scope=sheet'),
+        ...sheetRef,
         sheetIds: str('Global scope: comma-separated epic filter; -1 = none'),
         featIds: str('Global scope: comma-separated FEAT filter; -1 = none'),
         labels: str('Comma-separated labels'),
         committedOnly: bool('Only committed rows'),
       }, ['scope']),
-      run: (a) => call('GET', '/api/gantt' + qs({
+      run: async (a) => call('GET', '/api/gantt' + qs({
         scope: a['scope'], pull: a['scope'] === 'sheet' ? 'all' : 'feat',
-        sheetId: a['sheetId'], sheetIds: a['sheetIds'], featIds: a['featIds'],
+        sheetId: a['scope'] === 'sheet' ? await sheetId(a) : undefined,
+        sheetIds: a['sheetIds'], featIds: a['featIds'],
         labels: a['labels'], committedOnly: a['committedOnly'] ? 1 : undefined,
       })),
     },
@@ -281,16 +337,17 @@ export function buildTools(call: Call): Record<string, Tool> {
 
     /* ---------- export / jira / git ---------- */
     export_data: {
-      description: 'Full-fidelity export (nothing is lost: comments, labels, dates, date-missed, tested, tri-state commit, custom columns, inheritance marks). view=board|pinned|commit exports exactly what that tab shows.',
+      description: 'Full-fidelity export (nothing is lost: comments, labels, dates, date-missed, tested, tri-state commit, custom columns, inheritance marks). view=board|pinned|commit exports exactly what that tab shows. One sheet (sheetId or key) or scope=workbook for everything.',
       inputSchema: obj({
         format: str('Export format (default json)', { enum: ['json', 'csv', 'tsv', 'md', 'html'] }),
         scope: str('sheet | workbook', { enum: ['sheet', 'workbook'] }),
-        sheetId: num('Required when scope=sheet'),
+        ...sheetRef,
         view: str('Per-tab export', { enum: ['board', 'pinned', 'commit'] }),
         save: bool('Also write the file into ~/Downloads on the server host'),
       }),
-      run: (a) => call('GET', '/api/export' + qs({
-        format: a['format'] ?? 'json', scope: a['scope'], sheetId: a['sheetId'],
+      run: async (a) => call('GET', '/api/export' + qs({
+        format: a['format'] ?? 'json', scope: a['scope'],
+        sheetId: (a['sheetId'] != null || a['key']) ? await sheetId(a) : undefined,
         view: a['view'], save: a['save'] ? 1 : undefined,
       })),
     },
@@ -318,12 +375,14 @@ export type RpcMessage = { jsonrpc?: string; id?: number | string | null; method
 
 export const PROTOCOL_VERSION = '2024-11-05'
 
-export const SERVER_INFO = { name: 'chia', version: '1.0.0' }
+export const SERVER_INFO = { name: 'chia', version: '1.1.0' }
 
 export const INSTRUCTIONS =
   'Chia: a Google-Sheets-style planner over Jira Data Center. Start with list_sheets, then '
-  + 'get_rows for a sheet. Only committed rows reach the kanban board (set_commit). Marking '
-  + 'done is close-gated (add_link first) and offers Testing/Automation spawns.'
+  + 'get_rows for a sheet. Rows and sheets can be addressed by Jira key everywhere (key / '
+  + 'parentKey / succKey / predKey — e.g. PROJ-460) instead of internal ids. Only committed '
+  + 'rows reach the kanban board (set_commit). Marking done is close-gated (add_link first) '
+  + 'and offers Testing/Automation spawns.'
 
 /**
  * Handle one JSON-RPC message. Returns the response object, or null for

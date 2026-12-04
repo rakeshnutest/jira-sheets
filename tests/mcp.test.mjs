@@ -177,3 +177,59 @@ test('stdio and HTTP expose the identical tool registry', async () => {
   const viaHttp = (await httpRpc({ jsonrpc: '2.0', id: 13, method: 'tools/list' })).json.result.tools.map(t => t.name).sort()
   assert.deepEqual(viaStdio, viaHttp)
 })
+
+/* ---------------- Jira-key addressing ---------------- */
+
+test('tools accept Jira keys everywhere: resolve, read, write, dependencies', async () => {
+  // Find a real issue key from the demo data.
+  const boot = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'list_sheets', arguments: {} } })).json.result.content[0].text)
+  const rows = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'get_rows', arguments: { sheetId: boot.sheets[0].id } } })).json.result.content[0].text).rows
+  const task = rows.find(r => r.level === 'task' && r.issueKey)
+  assert.ok(task, 'demo has a keyed task')
+
+  // resolve_key
+  const res = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'resolve_key', arguments: { key: task.issueKey.toLowerCase() } } })).json.result.content[0].text)
+  assert.equal(res.rowId, task.id, 'case-insensitive key resolves to the row')
+
+  // read by key
+  const gate = await httpRpc({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'get_close_gate', arguments: { key: task.issueKey } } })
+  assert.ok(!gate.json.result.isError)
+  assert.ok('pass' in JSON.parse(gate.json.result.content[0].text))
+
+  // write by key
+  const cm = await httpRpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'add_comment', arguments: { key: task.issueKey, body: 'commented via Jira key' } } })
+  assert.ok(!cm.json.result.isError, 'comment by key succeeds')
+  const back = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 25, method: 'tools/call', params: { name: 'get_comments', arguments: { key: task.issueKey } } })).json.result.content[0].text)
+  assert.ok(back.comments.some(c => c.body === 'commented via Jira key'))
+
+  // sheet by epic name / rows by sheet key
+  const sheetRes = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 26, method: 'tools/call', params: { name: 'resolve_key', arguments: { key: boot.sheets[0].name } } })).json.result.content[0].text)
+  assert.equal(sheetRes.kind, 'sheet')
+  const rowsByKey = await httpRpc({ jsonrpc: '2.0', id: 27, method: 'tools/call', params: { name: 'get_rows', arguments: { key: boot.sheets[0].name } } })
+  assert.ok(!rowsByKey.json.result.isError, 'get_rows by sheet name works')
+
+  // dependency by keys: create two tasks via MCP, link them by key
+  const feat = rows.find(r => r.level === 'feat')
+  const mk = async (summary) => JSON.parse((await httpRpc({
+    jsonrpc: '2.0', id: 28, method: 'tools/call',
+    params: { name: 'create_row', arguments: { key: boot.sheets[0].name, level: 'task', parentRowId: feat.id, summary } },
+  })).json.result.content[0].text)
+  const a = await mk('key-dep pred'), b = await mk('key-dep succ')
+  const fresh = JSON.parse((await httpRpc({ jsonrpc: '2.0', id: 29, method: 'tools/call', params: { name: 'get_rows', arguments: { sheetId: boot.sheets[0].id } } })).json.result.content[0].text).rows
+  const [pa, pb] = ['key-dep pred', 'key-dep succ'].map(s => fresh.find(r => r.summary === s))
+  const dep = await httpRpc({
+    jsonrpc: '2.0', id: 30, method: 'tools/call',
+    params: { name: 'add_dependency', arguments: { succKey: pb.issueKey ?? undefined, succRowId: pb.issueKey ? undefined : pb.id, predRowId: pa.id } },
+  })
+  assert.ok(!dep.json.result.isError, 'dependency with mixed id/key addressing')
+
+  // bad key → readable isError, not a protocol error
+  const bad = await httpRpc({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'get_comments', arguments: { key: 'PROJ-99999' } } })
+  assert.equal(bad.json.result.isError, true)
+  assert.match(bad.json.result.content[0].text, /Nothing matches/i)
+
+  // omitting both id and key → helpful message
+  const none = await httpRpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'get_comments', arguments: {} } })
+  assert.equal(none.json.result.isError, true)
+  assert.match(none.json.result.content[0].text, /rowId.*key|key.*rowId/i)
+})

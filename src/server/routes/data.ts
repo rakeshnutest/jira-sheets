@@ -355,6 +355,32 @@ export function registerData(app: FastifyInstance) {
 
   app.get<{ Params: { id: string } }>('/api/rows/:id/close-gate', async (req) => closeGate(Number(req.params.id)))
 
+  /**
+   * Resolve a Jira issue key (PROJ-460), sheet short code (UA) or sheet/epic
+   * name to local ids — so API and MCP callers can speak Jira keys without
+   * ever seeing a row id. Case-insensitive.
+   */
+  app.get<{ Querystring: { key?: string } }>('/api/resolve', async (req, reply) => {
+    const key = (req.query.key ?? '').trim()
+    if (!key) return reply.code(400).send({ error: { code: 'missing_key', message: 'Pass ?key=PROJ-460 (issue key), a sheet short code, or a sheet name' } })
+    const row = get<{ id: number; sheet_id: number; level: string; summary: string; issue_key: string | null }>(
+      'SELECT id, sheet_id, level, summary, issue_key FROM row WHERE issue_key=? COLLATE NOCASE AND deleted_at IS NULL', key,
+    )
+    if (row) {
+      return { kind: 'row', rowId: row.id, sheetId: row.sheet_id, level: row.level, summary: row.summary, issueKey: row.issue_key }
+    }
+    const sheet = get<{ id: number; name: string; epic_issue_key: string | null }>(
+      `SELECT id, name, epic_issue_key FROM sheet
+        WHERE archived_at IS NULL AND (epic_issue_key=? COLLATE NOCASE OR short_code=? COLLATE NOCASE OR name=? COLLATE NOCASE)`,
+      key, key, key,
+    )
+    if (sheet) {
+      const epicRow = get<{ id: number }>("SELECT id FROM row WHERE sheet_id=? AND level='epic' AND deleted_at IS NULL", sheet.id)
+      return { kind: 'sheet', sheetId: sheet.id, rowId: epicRow?.id ?? null, level: 'epic', summary: sheet.name, issueKey: sheet.epic_issue_key }
+    }
+    return reply.code(404).send({ error: { code: 'not_found', message: `Nothing matches "${key}" — not an issue key, sheet code or sheet name` } })
+  })
+
   /** Scheduling edit: duration / dates / mode. Returns the blast radius (§7.8). */
   app.patch<{ Params: { id: string }; Body: { duration?: number | null; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
     '/api/rows/:id/schedule',

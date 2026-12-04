@@ -6,7 +6,7 @@ import { unresolved } from '../../../config/jira.instance.ts'
 
 /** Grouped map of every endpoint — the API documents itself at GET /api. */
 const API_INDEX = {
-  meta: ['GET /healthz', 'GET /readyz', 'GET /api', 'GET /api/app/bootstrap'],
+  meta: ['GET /healthz', 'GET /readyz', 'GET /api', 'GET /api/app/bootstrap', 'GET /api/resolve?key=PROJ-460'],
   mcp: ['POST /mcp (Model Context Protocol, streamable-HTTP stateless; stdio twin: npm run mcp — docs/MCP.md)'],
   setup: ['GET /api/setup/state', 'POST /api/setup/verify', 'POST /api/setup/jira',
     'POST /api/setup/admin', 'POST /api/setup/discover', 'POST /api/setup/skip', 'POST /api/setup/git-token'],

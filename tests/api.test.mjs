@@ -473,3 +473,52 @@ test('boards filter by FEAT: featIds narrows kanban, pinned and commit board; -1
   const exp = await api(`/api/export?format=json&view=board&featIds=${feat.id}`)
   assert.equal(exp.json.rows.length, cards.length, 'per-tab export reproduces the FEAT-filtered board')
 })
+
+test('commit filter on all boards: explicit states override defaults and are honored by exports', async () => {
+  await loadWorld()
+  // ensure at least one row in each bucket
+  const rows = rowsBySheet[sheets[0].id].filter(r => r.level === 'task')
+  assert.ok(rows.length >= 3)
+  await api(`/api/rows/${rows[0].id}/commit`, { method: 'POST', body: { committed: true } })
+  await api(`/api/rows/${rows[1].id}/commit`, { method: 'POST', body: { committed: false } })
+  await api(`/api/rows/${rows[2].id}/commit`, { method: 'POST', body: { committed: null } })
+
+  // kanban default: committed only
+  const def = (await api('/api/board')).json
+  assert.equal(def.committedOnly, true)
+  assert.ok(!boardIds(def).includes(rows[1].id) && !boardIds(def).includes(rows[2].id))
+
+  // commit=blank overrides the committed-only rule: undecided cards appear
+  const blank = (await api('/api/board?commit=blank')).json
+  assert.equal(blank.committedOnly, false)
+  assert.ok(boardIds(blank).includes(rows[2].id), 'blank row now visible on the kanban')
+  assert.ok(!boardIds(blank).includes(rows[0].id), 'committed row excluded by the explicit filter')
+
+  // multiple states
+  const two = (await api('/api/board?commit=deferred,blank')).json
+  assert.ok(boardIds(two).includes(rows[1].id) && boardIds(two).includes(rows[2].id))
+  assert.ok(!boardIds(two).includes(rows[0].id))
+
+  // pinned board: commit filter applies on top of pinned
+  await api(`/api/rows/${rows[1].id}/pin`, { method: 'POST', body: { pinned: true } })
+  const pinnedAll = (await api('/api/board?pinned=1')).json
+  assert.ok(boardIds(pinnedAll).includes(rows[1].id), 'pinned shows regardless of commit by default')
+  const pinnedCommitted = (await api('/api/board?pinned=1&commit=committed')).json
+  assert.ok(!boardIds(pinnedCommitted).includes(rows[1].id), 'deferred pin filtered out by commit=committed')
+  await api(`/api/rows/${rows[1].id}/pin`, { method: 'POST', body: { pinned: false } })
+
+  // commit board lanes narrow
+  const cb = (await api('/api/commit-board?commit=deferred')).json
+  const cbCounts = Object.fromEntries(cb.columns.map(c => [c.id, c.count]))
+  assert.equal(cbCounts.committed, 0)
+  assert.equal(cbCounts.undecided, 0)
+  assert.ok(cbCounts.deferred >= 1)
+
+  // per-tab export fidelity
+  const exp = (await api('/api/export?format=json&view=board&commit=deferred,blank')).json
+  assert.equal(exp.rows.length, boardIds(two).length, 'export matches the filtered board')
+  assert.ok(exp.rows.every(x => x.Commit !== 'committed'))
+
+  // junk values are ignored, not an error
+  assert.equal((await api('/api/board?commit=bogus')).json.committedOnly, true)
+})

@@ -303,11 +303,12 @@ export function buildTools(call: Call): Record<string, Tool> {
         featIds: str('Comma-separated FEAT row ids; -1 = none (feat list comes in the board response)'),
         labels: str('Comma-separated labels'),
         owners: str('Comma-separated owners'),
+        commit: str('Commit states to show: comma of committed,deferred,blank — overrides the board default (kanban: committed only)'),
         pinned: bool('true for the Pinned board'),
       }),
       run: (a) => call('GET', '/api/board' + qs({
         sheetIds: a['sheetIds'], featIds: a['featIds'], labels: a['labels'], owners: a['owners'],
-        pinned: a['pinned'] ? 1 : undefined,
+        commit: a['commit'], pinned: a['pinned'] ? 1 : undefined,
       })),
     },
     get_commit_board: {
@@ -316,8 +317,9 @@ export function buildTools(call: Call): Record<string, Tool> {
         sheetIds: str('Comma-separated sheet ids; -1 = none'),
         featIds: str('Comma-separated FEAT row ids; -1 = none'),
         labels: str('Comma-separated labels'),
+        commit: str('Commit states to show: comma of committed,deferred,blank'),
       }),
-      run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], featIds: a['featIds'], labels: a['labels'] })),
+      run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], featIds: a['featIds'], labels: a['labels'], commit: a['commit'] })),
     },
     get_gantt: {
       description: 'Gantt data. scope=sheet for one epic’s full task tree (give sheetId or key); scope=global for the cross-epic FEAT rollup (task deps lifted to FEATs, "via task").',
@@ -360,12 +362,13 @@ export function buildTools(call: Call): Record<string, Tool> {
         scope: str('sheet | workbook', { enum: ['sheet', 'workbook'] }),
         ...sheetRef,
         view: str('Per-tab export', { enum: ['board', 'pinned', 'commit'] }),
+        commit: str('Commit states to include: comma of committed,deferred,blank'),
         save: bool('Also write the file into ~/Downloads on the server host'),
       }),
       run: async (a) => call('GET', '/api/export' + qs({
         format: a['format'] ?? 'json', scope: a['scope'],
         sheetId: (a['sheetId'] != null || a['key']) ? await sheetId(a) : undefined,
-        view: a['view'], save: a['save'] ? 1 : undefined,
+        view: a['view'], commit: a['commit'], save: a['save'] ? 1 : undefined,
       })),
     },
     get_jira_payloads: {

@@ -466,7 +466,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Commit board — three columns (§8.3). */
-  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string; sheetIds?: string; featIds?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; kpis?: string; sheetIds?: string; featIds?: string; commit?: string } }>(
     '/api/commit-board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -480,6 +480,7 @@ export function registerData(app: FastifyInstance) {
       const fbRaw = (req.query.featIds ?? '').split(',').map(Number)
       const fbNone = fbRaw.includes(-1)
       const wantFeats = fbRaw.filter((n) => n > 0)
+      const wantCommit = parseCommitFilter(req.query.commit)
 
       const rows = all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -491,6 +492,7 @@ export function registerData(app: FastifyInstance) {
         if (cbNone || fbNone) return false
         if (wantSheets.length && !wantSheets.includes(r.sheetId)) return false
         if (wantFeats.length && !(r.feat && wantFeats.includes(r.feat.id))) return false
+        if (wantCommit.length && !wantCommit.includes(commitBucket(r.committed))) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -537,11 +539,16 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Kanban — committed only (§8.4). */
+  /** Tri-state bucket of a row, as filter words. */
+  const commitBucket = (c: number | null) => (c === 1 ? 'committed' : c === 0 ? 'deferred' : 'blank')
+  const parseCommitFilter = (raw?: string) => (raw ?? '').split(',')
+    .filter((x) => ['committed', 'deferred', 'blank'].includes(x))
+
   const workbookFeats = (wbId: number) => all<{ id: number; summary: string; sheet_id: number; bar_color: string | null }>(
     `SELECT r.id, r.summary, r.sheet_id, r.bar_color FROM row r JOIN sheet s ON s.id=r.sheet_id
        WHERE s.workbook_id=? AND r.level='feat' AND r.deleted_at IS NULL ORDER BY s.position, r.position`, wbId)
 
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string } }>(
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string; commit?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -574,9 +581,14 @@ export function registerData(app: FastifyInstance) {
       // commit state — you pinned it because you want eyes on it.
       const pinnedOnly = req.query.pinned === '1'
       if (pinnedOnly) rows = rows.filter((r) => r.pinned)
+      // Commit filter (saved per browser): explicit states override each
+      // board's default — kanban's committed-only, the pinned board's "any".
+      const wantCommit = parseCommitFilter(req.query.commit)
+      if (wantCommit.length) rows = rows.filter((r) => wantCommit.includes(commitBucket(r.committed)))
 
       const visible = rows.filter((r) => {
-        if (!pinnedOnly && r.committed !== 1) return false   // committed work only, always
+        // committed work only — unless the user explicitly chose commit states
+        if (!pinnedOnly && !wantCommit.length && r.committed !== 1) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -592,7 +604,8 @@ export function registerData(app: FastifyInstance) {
           rows: visible.filter((r) => r.stage === s)
             .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
         })),
-        committedOnly: true,
+        committedOnly: wantCommit.length === 0,
+        commit: wantCommit,
         scope: ids.length ? 'selection' : 'workbook',
         sheetIds: ids,
         feats: workbookFeats(wb.id),
@@ -884,7 +897,7 @@ export function registerData(app: FastifyInstance) {
 
   /* ---------------- export (§9): the full picture, one row per item ------- */
 
-  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; pinned?: string; save?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; commit?: string; pinned?: string; save?: string } }>(
     '/api/export',
     async (req, reply) => {
       const fmt = (req.query.format ?? 'csv').toLowerCase()
@@ -903,6 +916,7 @@ export function registerData(app: FastifyInstance) {
       const fOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
       const fFeats = (req.query.featIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const fCommit = parseCommitFilter(req.query.commit)
       const tabKeeps = (r: ReturnType<typeof hydrate>): boolean => {
         if (!view) return true
         if (r.level === 'epic' || r.level === 'feat') return false     // boards show tasks
@@ -913,8 +927,9 @@ export function registerData(app: FastifyInstance) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
           if (!o || !fOwners.includes(o)) return false
         }
+        if (fCommit.length && !fCommit.includes(commitBucket(r.committed))) return false
         if (view === 'pinned') return r.pinned
-        if (view === 'board') return r.committed === 1
+        if (view === 'board') return fCommit.length ? true : r.committed === 1
         return true   // commit board: all three states, its column says which
       }
 

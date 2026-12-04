@@ -233,14 +233,18 @@ rows (that is the board's reason to exist — there is no "show everything"
 escape hatch). Query params:
 - `sheetIds=41,44` — any checked subset of epics; empty = all; **`-1` = explicitly none** (the "Uncheck all" sentinel — returns empty columns rather than falling back to "all")
 - `featIds=12,15` — same semantics for FEATs (`-1` = none); the response's `feats` array feeds the dropdown
+- `commit=committed,deferred,blank` — any mix of the tri-state; an explicit
+  choice **overrides the committed-only default** (and the pinned board's
+  any-state default). Unknown values are ignored. The response's
+  `committedOnly` flips to `false` when the override is active
 - `labels=JAN-2027,...`, `owners=ana,...` — OR within a filter, AND across filters
 - `pinned=1` — the Pinned board: hand-picked cards regardless of commit state.
 
 ### `GET /api/commit-board`
 Tri-state triage: columns `undecided | deferred | committed`, each grouped by
 epic: `{ id, label, count, groups: [{ sheetId, name, epicKey, rows }] }`.
-Same `sheetIds` / `featIds` / `labels` / `owners` / `kpis` params, same `-1`
-sentinel; also returns `feats` for the dropdown.
+Same `sheetIds` / `featIds` / `commit` / `labels` / `owners` / `kpis` params,
+same `-1` sentinel; also returns `feats` for the dropdown.
 
 ### `GET /api/gantt`
 Params: `scope=sheet&sheetId=41&pull=all` (single-epic full tree) or
@@ -268,8 +272,8 @@ Params:
 - `format=csv|tsv|json|md|html` (default csv)
 - `scope=sheet&sheetId=41` or `scope=workbook`
 - `view=board|pinned|commit` — **per-tab export**: reproduces exactly what
-  that tab shows (same filters — `sheetIds`, `featIds`, `labels`, `owners` —
-  plus a `Board column` field)
+  that tab shows (same filters — `sheetIds`, `featIds`, `commit`, `labels`,
+  `owners` — plus a `Board column` field)
 - `save=1` — the server also writes the file into `~/Downloads` and returns
   the absolute path (for environments where browser downloads are hijacked)
 

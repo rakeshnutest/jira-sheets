@@ -37,6 +37,7 @@ function saveFilters() {
       labels: [...S.filters.labels],
       owners: [...S.filters.owners],
       kpis: [...S.filters.kpis],
+      commit: [...S.filters.commit],
       epics: [...S.epicSel],
       feats: [...S.featSel],
     }))
@@ -51,6 +52,7 @@ function restoreFilters() {
     S.filters.labels = new Set(f.labels ?? [])
     S.filters.owners = new Set(f.owners ?? [])
     S.filters.kpis = new Set(f.kpis ?? [])
+    S.filters.commit = new Set((f.commit ?? []).filter((x) => ['committed', 'deferred', 'blank'].includes(x)))
     S.epicSel = new Set(f.epics ?? [])
     S.featSel = new Set(f.feats ?? [])
   } catch { /* corrupt state is worth less than a clean start */ }
@@ -60,7 +62,7 @@ const S = {
   boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
   ganttColor: 'feat', ganttZoom: 'week',
   showDeps: true, showCrit: true, showSlack: false, ganttKanbanOnly: false,
-  filters: { labels: new Set(), owners: new Set(), kpis: new Set() },
+  filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
   epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
@@ -1774,6 +1776,7 @@ function exportTarget() {
     if (S.filters.owners.size) qs.owners = [...S.filters.owners].join(',')
     if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
     if (S.featSel.size) qs.featIds = [...S.featSel].join(',')
+    if (S.filters.commit.size) qs.commit = [...S.filters.commit].join(',')
     return { qs, what: S.view === 'kanban' ? 'this Kanban (current filters)' : S.view === 'pinned' ? 'the pinned cards' : 'the Commit board' }
   }
   if (S.view === 'gantt' && S.epicSel.size !== 1) {
@@ -1943,13 +1946,14 @@ async function viewCommit() {
   if (S.filters.kpis.size) qs.set('kpis', [...S.filters.kpis].join(','))
   if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   if (featSelParam()) qs.set('featIds', featSelParam())
+  if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
   const d = await api('/api/commit-board?' + qs)
   topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
     epicFilterButton(),
     { el: featFilterNode(d.feats ?? [], 'commit') },
     ...jiraButtons({ label: 'Commit board — all epics' }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
-  filterBar(d.shown, d.total, ['labels', 'owners', 'kpis'])
+  filterBar(d.shown, d.total, ['commit', 'labels', 'owners', 'kpis'])
 
   $('#view').classList.add('boardhost')
   const host = el('div', 'cols')
@@ -2075,18 +2079,24 @@ function filterBar(shown, total, which) {
     })
     bar.append(b)
   }
+  if (which.includes('commit')) {
+    mk('commit', 'Commit',
+      [{ k: 'committed', l: '\u2713 Committed' }, { k: 'deferred', l: '\u25cb Deferred' }, { k: 'blank', l: '\u2014 Blank (undecided)' }],
+      (o) => o.k, (o) => o.l)
+  }
   if (which.includes('labels')) mk('labels', 'Labels', S.boot.labels, (l) => l.name, (l) => l.name + (l.is_system ? ' (system)' : ''))
   if (which.includes('owners')) mk('owners', 'Owner', S.boot.people, (p) => p.username, (p) => p.display_name)
   if (which.includes('kpis')) mk('kpis', 'KPI', S.boot.kpis, (k) => k.key, (k) => k.label)
   const shownEl = el('span', null, `${shown} of ${total} shown`)
-  if (S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size) {
+  const activeFilters = S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size + S.filters.commit.size
+  if (activeFilters) {
     shownEl.title = 'This filter is saved — it stays applied when you leave and come back'
     shownEl.textContent += ' · saved'
   }
   bar.append(shownEl)
-  if (S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size) {
+  if (activeFilters) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); go(S.view) }
+    c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); S.filters.commit.clear(); go(S.view) }
     bar.append(c)
   }
 }
@@ -2100,13 +2110,14 @@ async function viewKanban(opts = {}) {
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   if (featSelParam()) qs.set('featIds', featSelParam())
+  if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
   const d = await api('/api/board?' + qs)
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
   topbar([pinnedBoard ? '📌 Pinned board' : '⊞ Kanban',
     { el: el('span', 'ekey', pinnedBoard
-      ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked, commit state ignored`
-      : epicSelLabel() + ' · committed work only') },
+      ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked${S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ', commit state ignored'}`
+      : epicSelLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ' · committed work only')) },
     'spacer',
     epicFilterButton(),
     { el: featFilterNode(d.feats ?? [], pinnedBoard ? 'pinned' : 'kanban') },
@@ -2125,7 +2136,7 @@ async function viewKanban(opts = {}) {
       } },
     ...jiraButtons({ label: `Kanban — ${epicSelLabel()}` }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
-  filterBar(d.shown, d.total, ['labels', 'owners'])
+  filterBar(d.shown, d.total, ['commit', 'labels', 'owners'])
   const bar = $('#subbar')
   bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
   if (d.notCommitted) {

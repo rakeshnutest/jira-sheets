@@ -65,8 +65,13 @@ at the top:
   genuinely means none (the board goes empty; it never silently falls back to
   "all"). The same FEAT dropdown exists on the Pinned and Commit boards, and
   per-tab exports honor it.
-- Label / owner filters; all filter choices persist per browser
-  (localStorage) — your JAN-2027 view is still the JAN-2027 view tomorrow.
+- **Commit ▾** — pick any mix of ✓ Committed / ○ Deferred / — Blank. An
+  explicit choice overrides each board's default (the kanban's committed-only,
+  the pinned board's "any state"); it exists on all three boards and exports
+  follow it.
+- Label / owner filters; all filter choices — commit included — persist per
+  browser (localStorage) — your JAN-2027 view is still the JAN-2027 view
+  tomorrow. *clear all* resets everything to defaults.
 - **Top items** — the executive story: up to 4 hand-written lines, collapsible,
   edited only by hand (it is deliberately not generated from the data).
 - **Clear status** for the standup tick, **⬇ Export** for this tab only.
@@ -78,7 +83,7 @@ at the top:
 ## Commit board
 
 Three lanes — *Undecided / Deferred / Committed* — grouped by epic inside each
-lane, with the same epic/label/owner filters. This is where weekly commitment
+lane, with the same epic/FEAT/commit/label/owner filters. This is where weekly commitment
 triage happens; the kanban board then only shows what survived triage.
 
 ## Pinned board

@@ -2429,13 +2429,18 @@ systemd, matching the macOS deployment host. Data lives in `data/`
 
 ### 17.6 Verification
 
-- `npm test` — 38 assertions: pure unit tests of the working-day engine
-  (`tests/unit.schedule.test.mjs`) plus a full API integration suite
-  (`tests/api.test.mjs`) that boots a disposable server on a random port with
-  a temp data dir and exercises every contract in `docs/API.md` — nesting
-  law, tri-state commit, close gate + spawn ledger, cycle refusal,
-  latest-predecessor wins, `-1` sentinel, export fidelity, payload shape,
-  admin gating, secret non-leakage.
+- `npm test` — 91 tests across five suites: working-day engine units
+  (`unit.schedule` — holidays, working weekends, six-day weeks, milestones,
+  long spans), security primitives (`unit.security` — envelope
+  seal/open/tamper, KEK lifecycle + 0600 perms, scrypt passwords, the
+  registered-value log redactor), the Jira push compiler (`mapping` —
+  multi-call groups, per-type rules, issuelink/customfield retargeting,
+  required-field enforcement over the API), the API integration suite
+  (`api` — nesting law, tri-state commit, close gate + spawn ledger, cycle
+  refusal, latest-predecessor wins, `-1` sentinel for epics AND feats,
+  export fidelity, payload shape, admin gating, secret non-leakage) and
+  both MCP transports (`mcp` — handshake, registry parity, Jira-key
+  addressing, isError semantics).
 - `npm run test:ui` — renders the real SPA in headless Chrome (JS executed)
   and asserts the visible shell: brand, every tab, the grid, stage pipeline,
   export control, and an empty error bar.

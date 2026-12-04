@@ -2,7 +2,7 @@
 
 A Google-Sheets-style web app over **Jira Data Center**. Hierarchy is `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with a six-stage Kanban board of committed work, comment sync, auto-spawned QA follow-ups, and full export. Shipped under the product name **Chia** — §17 records the as-built state.
 
-- **Status:** v1 built and verified (see §17); §1–§16 are the original design
+- **Status:** v1 built and verified. §1–§16 original design · §17 as-built record · **§18 rebuild blueprint** — §18 plus docs/API.md, docs/UI.md and docs/MCP.md are sufficient to reimplement the system from scratch; the six test suites are the acceptance criteria
 - **Target Jira:** Jira Data Center / Server (self-hosted), REST API **v2** + Agile API 1.0
 - **Store of record:** persistent on-disk **SQLite** (WAL), survives restarts; Jira remains authoritative for a defined subset of fields
 
@@ -2527,3 +2527,198 @@ MCP host drives the planner through typed tools instead of raw HTTP:
   scope automatically (per FEAT inside one epic, per EPIC in the global
   rollup) with the legend matching; only the Dependencies overlay remains a
   toggle, next to day/week/month zoom.
+
+---
+
+## 18. Rebuild blueprint — reimplement Chia from this document
+
+Everything needed to rebuild the system from scratch, with §1–§16 as the
+original design, §17 as the as-built deltas, and three normative companions:
+**docs/API.md** (every endpoint, bodies, errors), **docs/UI.md** (every
+screen and behavior), **docs/MCP.md** (the tool contract). Where this
+section and §1–§16 disagree, THIS section and the companions win — they
+describe what is actually running and tested.
+
+### 18.1 Runtime contract
+
+- Node ≥ 22.5. Runtime dependencies: exactly `fastify` + `@fastify/cookie`.
+  TypeScript runs via `--experimental-strip-types` with `erasableSyntaxOnly`
+  (no enums, no ctor-param properties, types must be erasable). No build step.
+- Storage: built-in `node:sqlite`, WAL mode, numbered idempotent migrations
+  (`001…010`), `VACUUM INTO` backups, refuse-boot on a future schema version.
+- One process serializes writes; readers are concurrent. Scale ceiling ≈ a
+  few dozen concurrent editors; past that, swap Postgres behind the same
+  schema.
+
+### 18.2 File map (what each file owes the system)
+
+```
+config/jira.instance.ts   every instance-specific Jira id as __TODO_*__ + unresolved()
+config/jira.mapping.ts    THE integration contract: per-type field mapping + required flags (§17.7)
+install.sh / uninstall.sh one-script install: port param, Jira+GitHub prompts, launchd agent, health gate
+src/server/
+  index.ts                boot order: open DB → migrate → consume bootstrap env (Jira PAT,
+                          git token, component) → seed admin login → CSP headers → register
+                          routes (health, setup, demo, data, mutate, admin, git, mcp, static)
+  env.ts                  flag → env → .env → default resolution (PORT, JIRASHEETS_DATA_DIR…)
+  log.ts                  registered-secret redactor (§18.6) + leveled JSON logging
+  crypto/envelope.ts      per-record DEK (AES-256-GCM) wrapped by the KEK file; scrypt passwords
+  db/index.ts             all/get/run/exec/tx/now over node:sqlite
+  db/migrate.ts           numbered migrations + backup()
+  schedule.ts             the scheduling engine (§18.5) — pure given a Cal, DB-backed loaders
+  deps.ts                 predecessor candidates (grouped), scope validation, cycle detection
+  jira/credential.ts      sealed PAT storage, status(), verification
+  jira/compile.ts         the push compiler (§17.7): CompileRow → ordered JiraOp group + skips
+  routes/data.ts          hydrate() (THE row contract, §18.4), boards, gantt, export, payloads,
+                          resolve, required-fields, schedule PATCH
+  routes/mutate.ts        rows/cells/labels/links/comments/deps/spawn/sheets/story mutations,
+                          required-field enforcement at creation
+  routes/admin.ts         session (scrypt), KPIs/labels/people/fields/calendars, required-fields
+                          override, jira-connection, health/audit
+  routes/git.ts           GitHub token lifecycle (write-only), repos, commit parsing, scheduler
+  routes/setup.ts         first-run wizard API
+  routes/demo.ts          demo seed/reset + setup/skip
+  routes/mcp.ts           MCP streamable-HTTP endpoint (stateless) over src/mcp/tools.ts
+  routes/static.ts        allowlist static serving, mtime ETags, ?v=__ASSETV__ stamping
+src/mcp/
+  tools.ts                shared tool registry (39) + JSON-RPC dispatcher; Jira-key resolution
+  server.ts               stdio transport (newline-delimited JSON-RPC), CHIA_URL env
+src/web/
+  workspace.html/.css/.js the whole SPA — vanilla JS, no framework (§18.7)
+  index.html/app.js       the setup wizard
+tests/                    six suites + ui-smoke.sh (§18.9)
+```
+
+### 18.3 Data model as built (schema v10)
+
+Core planning: `workbook` → `sheet` (one per EPIC; short_code, epic_issue_key,
+calendar_id, comments_cleared_at) → `row` (level epic|feat|task|subtask,
+parent_row_id, position REAL for fractional inserts, serial dense rank,
+summary/description, issue_key, stage, status fields, committed 1/0/NULL,
+committed_at, blocked, pinned, duration + duration_unit d|ed, schedule_mode
+auto|manual, constraint_kind/date, computed_start/computed_end, bar_color,
+spawned_from_row_id + spawn_template_id, sync_state, deleted_at soft delete).
+
+Columns & values: `field_def` (key/label/kind/config JSON incl. inherit,
+levels, position, hidden, required_on_create) + `cell` (row_id, field_id,
+value JSON, dirty, rev). Labels: `label_catalog` + `row_label`. KPIs:
+`kpi_option`. People: `app_user`.
+
+Scheduling: `row_dependency` (succ/pred, dep_type FS|SS|FF|SF, lag, lag_unit,
+cross_sheet, UNIQUE(succ,pred,type)), `calendar` (working_days JSON [1..7]),
+`calendar_exception` (date, working — holidays AND working weekends).
+
+Workflow: `commit_log`, `spawn_record` (UNIQUE(source_issue_id, template_id),
+status done|inflight|skipped — ALL THREE silence the Done offer),
+`comment` (author_display, jira_created_at, post_state), `exec_story`
+(max 4 enforced in the route), `audit_log`.
+
+Credentials: `service_credential` + `git_token` (cipher, nonce, dek_cipher,
+fingerprint, expires_at) — sealed by crypto/envelope with the KEK at
+`data/.kek` (0600). `session` for admin cookies. `app_setting` for runtime
+config (demo_mode, default_component, required_fields override, …).
+
+Jira plumbing (ready, mostly unused in demo): jira_* caches, outbox,
+sync_log, issue_link, presence, board_view, gantt_view/baseline.
+
+### 18.4 The hydrate contract
+
+One function (`routes/data.ts hydrate()`) turns a row record into the object
+EVERY consumer sees — grid, boards, gantt, exports, MCP. Rebuilders must keep
+this single-sourced. It computes: values{} from cells (+ `inheritedFrom` for
+component/sub-component walked up to the epic row), labels, predecessors
+(with per-edge `driving` flag and implied dates), feat breadcrumb
+(id/name/color via parent walk), overdue/overdueDays vs today, dueSoon/
+dueInDays, lastComment/lastCommentAt, commentedSinceClear (vs the sheet's
+comments_cleared_at), dirty/dirtyFields (cell.dirty), critical/slack, pinned,
+spawned/spawnTemplate. Shape: docs/API.md §"GET /api/sheets/:id/rows".
+
+### 18.5 Invariants catalog (each is test-pinned)
+
+1.  Nesting law: EPIC→FEAT, FEAT→TASK|SUBTASK, TASK→SUBTASK, SUBTASK leaf —
+    409 bad_nesting server-side; `allowedChildren` in bootstrap.
+2.  Tri-state commit: committed/deferred/blank; ONLY committed reaches the
+    kanban unless an explicit `commit=` filter overrides; `committed` label
+    mirrors the flag; every change logged to commit_log.
+3.  Close gate: Done needs one code link (gerrit|commit|pr) OR design link;
+    409 close_gate with per-rule pass/fail; explicit override allowed.
+4.  Spawn ledger: UNIQUE(source,template); done/inflight/skipped all
+    suppress re-offering; spawned tickets are FS-linked to their source.
+5.  Scheduling: inclusive working-day arithmetic (Mon+5d=Fri; 1d task starts
+    and ends same day); implicit FS on predecessor END; multiple predecessors
+    → max() wins and that edge is flagged `driving`; cycles refused BEFORE
+    any write with the loop named; parent rollup skipped when the parent has
+    its own duration; dep-type-aware backward pass for slack/critical;
+    ancestors/descendants never offered or accepted as predecessors.
+6.  Sentinel: in sheetIds/featIds, `-1` means EXPLICITLY NONE (empty result),
+    distinct from "param absent = everything". UI "Uncheck all" sends it.
+7.  Inheritance: component/sub-component blank on a row = the epic's value,
+    marked inheritedFrom; clearing a cell (null) resumes inheritance;
+    inherited values satisfy required-field checks.
+8.  Required fields: per-type mapping `required` flags, admin runtime
+    override REPLACES per level; creation refuses with 400 missing_required
+    naming the gaps; values arrive via `fields{}` and store as dirty cells.
+9.  Mapping/compiler: Chia never assumes a Jira field exists; every field
+    routes through config/jira.mapping.ts (first match per type wins); one
+    Chia change may be N ordered Jira calls sharing a group; skips carry
+    reasons; transition is always the group's last call.
+10. Comments: always authored as the service-token account; the standup
+    tick (clear-status) never deletes anything.
+11. Secrets: tokens write-only (fingerprint+expiry only), envelope-encrypted,
+    redaction by registered value (never shape heuristics), no route at any
+    privilege returns credential material.
+12. Exports lose nothing: every column incl. admin-added, comments verbatim,
+    tri-state as words, inherited values marked; per-tab exports reproduce
+    the tab's exact filters; `save=1` writes into ~/Downloads server-side.
+13. Readiness: demo mode is ready (200 {mode:"demo"}); 503 only when neither
+    demo nor a configured Jira.
+
+### 18.6 Security model
+
+KEK file `data/.kek` (0600, backed up separately) wraps per-record DEKs
+(AES-256-GCM, fresh DEK+nonce per seal). Admin passwords scrypt (N=2^15,
+explicit maxmem). Log redaction: secrets register themselves on decryption
+and are masked by exact value; Bearer/Basic header values and sensitive key
+names always masked; deliberately NO base64-shape heuristics (they destroy
+paths and issue keys). Admin session cookie is the only auth boundary;
+deploy behind the network/reverse proxy (§12.1). MCP exposes no admin
+mutations.
+
+### 18.7 SPA architecture (src/web/workspace.js, ~2700 lines, no framework)
+
+Single global state `S` (boot payload, view, sheetId, epicSel/featSel Sets
+with the -1 sentinel, filters {labels,owners,kpis,commit} Sets, gantt
+options, collapse flags). `go(view)` is the only router: saves filters,
+clears the view, dispatches to one `view*()` function per tab (viewSheet,
+viewKanban (+pinned), viewCommit, viewGantt, viewGit, viewAdmin). Everything
+re-renders from the server on every transition — no client cache to
+invalidate. Persistence: `chia.filters.v1` (labels/owners/kpis/epics/feats/
+commit), `storyCollapsed`, `dashCollapsed`, rail state. Shared widgets:
+topbar(), filterBar() (generic checkbox-dropdown maker over S.filters),
+epicFilterButton/featFilterNode (sentinel semantics), popover(), toastUndo,
+normalizeDialog (dismiss-left/primary-right), hover cards, cardFor().
+CSS: tokens in workspace.css (feat-1..8, epic-1..6, --s-<stage>-bg/fg/br),
+`[hidden]{display:none!important}`, boardhost/gantthost own their scrolling.
+Assets: served with mtime ETags + `?v=<hash>` stamping — HTML is no-store.
+
+### 18.8 Deployment
+
+`install.sh --port N` end to end: preflight (named port holder check),
+`npm ci`, KEK generation, interactive Jira (URL/project/email/PAT/component)
+and GitHub (username+token; after first install 409 → admin rotation using
+$ADMIN_PASSWORD), optional demo seed, launchd user agent
+`com.jirasheets.app` (RunAtLoad+KeepAlive, ABSOLUTE npm path — launchd has a
+bare PATH; respawn throttle ≈40s), health gate, prints nginx/Caddy snippets
+with SSE buffering off. Data survives reboots in `data/` (DB WAL + .kek).
+Restart = `pkill -f 'src/server/index.ts'` then poll /healthz (throttle!).
+
+### 18.9 Verification recipe
+
+`npm test` (107 across six suites: unit.schedule, unit.security, mapping,
+api, api2, mcp) + `npm run test:ui` (REAL headless-Chrome render asserting
+brand/tabs/board/dashboard/no-error-bar). Each API suite boots a throwaway
+server on a derived port with a temp JIRASHEETS_DATA_DIR — never the live
+instance. Release habit: run the loop script (20–50 iterations) before
+pushing; keep `git diff --cached` free of .env/.kek/.db (the standing
+pre-commit grep). A rebuild is DONE when all six suites pass unmodified —
+they encode the contracts, not the implementation.

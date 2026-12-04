@@ -6,8 +6,10 @@ A spreadsheet, Kanban board and Gantt chart over **Jira Data Center**.
 `Workbook → Sheet (EPIC) → FEAT → TASK → SUBTASK`, with Smartsheet-style
 scheduling, commit gating, auto-spawned QA follow-ups, and full export.
 
-Full design: **[docs/SPEC.md](docs/SPEC.md)** (17 sections — §17 is the as-built
-record). API reference: **[docs/API.md](docs/API.md)**. UI guide:
+Full design: **[docs/SPEC.md](docs/SPEC.md)** (18 sections — §17 as-built,
+**§18 is a rebuild blueprint**: file map, schema v10, hydrate contract,
+13-invariant catalog, SPA architecture — enough to reimplement from docs
+alone, with the test suites as acceptance criteria). API reference: **[docs/API.md](docs/API.md)**. UI guide:
 **[docs/UI.md](docs/UI.md)**. MCP integration:
 **[docs/MCP.md](docs/MCP.md)**. Section numbers
 below refer to it.

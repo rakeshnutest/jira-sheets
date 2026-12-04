@@ -53,8 +53,11 @@ tools) and a Jira DC >= 8.14 Personal Access Token.
 |---|---|
 | ✅ **M0** | one-script install, service PAT with envelope encryption + rotation, admin passphrase gate, SQLite + migrations, Jira DC adapter, schema discovery, `jira:doctor`, first-run wizard |
 | ✅ **Scheduling engine** | §7.8 — working calendar, FS/SS/FF/SF + lag, topological recompute, cycle refusal, parent rollup, slack and critical path, cross-sheet blast-radius preview |
-| ✅ **UI workflow** | sheet grid, commit board, Kanban, Gantt, admin dashboard — walkable on demo data |
-| ⬜ next | the Jira write path: create, push, transitions, labels, comments (M3–M7) |
+| ✅ **UI workflow** | Kanban landing page with a collapsible dashboard strip, sheet grid, commit board, pinned board, Gantt, admin dashboard — epic/FEAT/commit filters saved per browser |
+| ✅ **Jira write-path design** | per-type field mapping (`config/jira.mapping.ts`) + push compiler: one Chia change → grouped, ordered Jira DC REST v2 calls with a skipped-fields report; mandatory-at-creation fields per type (admin-overridable) |
+| ✅ **MCP** | `POST /mcp` (streamable-HTTP) + stdio twin, 39 tools, Jira-key addressing — see `docs/MCP.md` |
+| ✅ **Tests** | 106 across six suites (`npm test`) + headless-Chrome UI smoke (`npm run test:ui`) |
+| ⬜ next | live Jira replay: walking the compiled payload groups against a real instance (apply engine + conflict handling) |
 
 Open `http://localhost:8080/`. The wizard walks through the Jira connection and
 the admin password — or press **Skip setup & explore the UI**.

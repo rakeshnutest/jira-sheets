@@ -107,6 +107,10 @@ The hand-picked set: every pinned card, regardless of commit state or stage.
   dependencies are lifted to the FEATs and labeled "via task".
 - Critical path and slack are computed dependency-type-aware; holidays appear
   as shaded non-working days; overdue bars are flagged.
+- **Toolbar**: deliberately small — a Dependencies overlay toggle and
+  day/week/month zoom. Critical-path highlighting is always on (information,
+  not a mode), and bar colour follows the scope automatically: per FEAT
+  inside one epic, per EPIC in the global rollup, legend matching.
 - **Filter bar (bottom, always visible)**: Epics ▾ and FEATs ▾ checkbox
   dropdowns, plus label and owner filters and a live bar count. Checking
   exactly one epic switches to that epic's detailed tree. The bar stays

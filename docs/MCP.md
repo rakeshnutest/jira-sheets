@@ -115,13 +115,17 @@ matches…"), never a protocol error.
 | `recompute_schedule` | Full forward pass |
 
 ### Boards / Gantt / story
-`get_board` (kanban or `pinned: true`; `sheetIds: "-1"` = explicitly none) ·
-`get_commit_board` · `get_gantt` (`scope: sheet` full tree / `scope: global`
-FEAT rollup) · `get_story` · `add_story_line` (max 4) · `edit_story_line`
+`get_board` (kanban or `pinned: true`; `sheetIds`/`featIds` with `"-1"` =
+explicitly none; `commit: "committed,deferred,blank"` overrides the
+committed-only default; response carries the dashboard `summary`) ·
+`get_commit_board` (same filters) · `get_gantt` (`scope: sheet` full tree /
+`scope: global` FEAT rollup; `featIds`, `committedOnly`) · `get_story` ·
+`add_story_line` (max 4) · `edit_story_line`
 
 ### Export / Jira / Git
-`export_data` (json/csv/tsv/md/html; `view=board|pinned|commit` per-tab;
-`save: true` also writes to `~/Downloads` on the host) ·
+`export_data` (json/csv/tsv/md/html; `view=board|pinned|commit` per-tab with
+the same `commit` filter; `save: true` also writes to `~/Downloads` on the
+host) ·
 `get_jira_payloads` (the local diff compiled into grouped, ordered Jira DC
 REST v2 calls — one Chia change may be several calls — with a skipped-fields
 report) · `get_jira_mapping` (the per-type Chia→Jira field contract) ·

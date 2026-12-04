@@ -328,9 +328,11 @@ payload carries the same `requiredFields` for the UI.
 its mapping defaults; other levels keep theirs; `{ "override": null }` clears.
 Levels and field keys are validated.
 
-### `POST /api/push`, `POST /api/push/apply`, `POST /api/pull`
+### `POST /api/push`, `POST /api/push/apply`, `POST /api/pull`, `POST /api/pull/apply`
 Demo-mode simulation of applying/pulling; in a connected install these walk
-the same payloads against the real instance.
+the same payloads against the real instance. `POST /api/git/simulate`
+(demo-only) fabricates a merged commit so the close-gate/git flow is
+walkable without GitHub.
 
 ---
 
@@ -347,20 +349,62 @@ the same payloads against the real instance.
 
 ## Admin (session-gated)
 
-`POST /api/admin/login` `{ username, password }` → session cookie.
-Credentials exist **only** here; the rest of the app has no login.
+Credentials exist **only** here; the rest of the app has no login. Every
+route below requires the session cookie from login (else 401).
 
-- **KPIs** — CRUD + usage count + safe-delete modes (strip from rows / keep).
-- **Labels** — CRUD; whitespace refused with a hyphenated suggestion;
-  case-insensitive near-duplicates refused; `POST /api/admin/labels/bulk`
-  `{ names: ["JAN-2027", …] }` adds many, reporting `added` and `skipped`.
-- **People** — CRUD, used by owner/reviewer pickers.
-- **Fields** — custom columns (text/number/date/select/person); they ride
-  along in exports automatically.
-- **Calendars** — `GET /api/admin/calendars` (with exceptions);
-  `POST …/:id/holidays` `{ date, endDate?, label?, working? }` (a range adds
-  each day; `working: true` makes a weekend count); `DELETE …/:id/holidays/:date`.
-  Weekends are off by default; changes reshape every computed date on the
-  next recompute.
-- **Jira connection** — view (redacted) and update the URL/project/PAT.
-- **Health / audit** — KEK fingerprint, DB size, migration level, audit trail.
+### Session
+| Route | What it does |
+|---|---|
+| `POST /api/admin/login` | `{ username, password }` → session cookie |
+| `POST /api/admin/logout` | Kill the session (the cookie stops working immediately) |
+| `GET /api/admin/session` | `{ admin: bool }` — is this cookie live? |
+| `PUT /api/admin/passphrase` | Change the admin password (scrypt-hashed) |
+
+### KPIs
+| Route | What it does |
+|---|---|
+| `GET /api/admin/kpis` | Catalog, archived last |
+| `POST /api/admin/kpis` | `{ label, description?, color?, key? }` — key derived from the label; duplicate key → 409 |
+| `GET /api/admin/kpis/:id/usage` | How many rows reference it (drives the safe-delete dialog) |
+| `DELETE /api/admin/kpis/:id` | Safe-delete modes: strip from rows / keep values |
+
+### Labels
+| Route | What it does |
+|---|---|
+| `GET /api/admin/labels` | Catalog |
+| `POST /api/admin/labels` | Whitespace refused with a hyphenated suggestion; case-insensitive near-duplicates → 409 |
+| `POST /api/admin/labels/bulk` | `{ names: ["JAN-2027", …] }` — adds many, reports `added` and `skipped` |
+| `DELETE /api/admin/labels/:id` | Remove from the catalog |
+
+### People
+| Route | What it does |
+|---|---|
+| `GET /api/admin/people` | Everyone the owner/reviewer pickers offer |
+| `POST /api/admin/people` | `{ displayName, username?, jiraName?, role? }` — username derived from the display name, separators collapsed |
+| `PATCH /api/admin/people/:id` | Update |
+| `DELETE /api/admin/people/:id` | Remove |
+
+### Custom fields
+| Route | What it does |
+|---|---|
+| `GET /api/admin/fields` | Every column definition |
+| `POST /api/admin/fields` | `{ label, kind, levels?, options?, jiraFieldId? }` — kinds: text/longtext/number/date/select/multiselect/user/url/checkbox/duration; new columns ride along in exports automatically |
+| `PATCH /api/admin/fields/:id` | Update (label, options, levels, hidden…) |
+| `DELETE /api/admin/fields/:id` | Remove the column |
+
+### Calendars
+| Route | What it does |
+|---|---|
+| `GET /api/admin/calendars` | Calendars with their exceptions |
+| `POST /api/admin/calendars/:id/holidays` | `{ date, endDate?, label?, working? }` — a range adds each day; `working: true` makes a weekend count. Weekends are off by default; changes reshape every computed date on the next recompute |
+| `DELETE /api/admin/calendars/:id/holidays/:date` | Remove one exception |
+
+### Required fields / Jira connection / health
+| Route | What it does |
+|---|---|
+| `GET/PUT /api/admin/required-fields` | Runtime override of mandatory-at-creation fields (see above) |
+| `GET /api/admin/jira-connection` | Connection state, token redacted to a fingerprint |
+| `PUT /api/admin/jira-connection` | Update URL/project/PAT (write-only) |
+| `POST /api/admin/jira-connection/test` | Verify without storing |
+| `GET /api/admin/health` | KEK fingerprint, DB size, migration level |
+| `GET /api/admin/audit` | The audit trail |

@@ -2429,7 +2429,7 @@ systemd, matching the macOS deployment host. Data lives in `data/`
 
 ### 17.6 Verification
 
-- `npm test` — 91 tests across five suites: working-day engine units
+- `npm test` — 106 tests across six suites: working-day engine units
   (`unit.schedule` — holidays, working weekends, six-day weeks, milestones,
   long spans), security primitives (`unit.security` — envelope
   seal/open/tamper, KEK lifecycle + 0600 perms, scrypt passwords, the
@@ -2440,12 +2440,17 @@ systemd, matching the macOS deployment host. Data lives in `data/`
   refusal, latest-predecessor wins, `-1` sentinel for epics AND feats,
   export fidelity, payload shape, admin gating, secret non-leakage) and
   both MCP transports (`mcp` — handshake, registry parity, Jira-key
-  addressing, isError semantics).
+  addressing, isError semantics), and a coverage-expansion suite (`api2` —
+  resolver edges, admin session/people/fields/KPI CRUD, blocked and delete
+  flows, spawn-skip, schedule preview non-mutation, gantt filters, export
+  formats, comment deletion). Writing `api2` caught a real bug: the Done
+  spawn offer ignored `skipped` ledger entries, so declining follow-ups
+  did not silence the prompt — fixed, with the test pinning it.
 - `npm run test:ui` — renders the real SPA in headless Chrome (JS executed)
   and asserts the visible shell: brand, every tab, the grid, stage pipeline,
   export control, and an empty error bar.
-- Both suites were run in a 50-iteration loop (UI smoke every 10th) with
-  **50/50 green** before release.
+- The suites run in release loops before every push (50× at v1, 20× after
+  the MCP/mapping wave) — all green, zero flakes observed.
 - Documentation: `docs/API.md` (full endpoint reference) and `docs/UI.md`
   (per-tab guide).
 
@@ -2479,3 +2484,46 @@ a field exists in Jira.**
 - **Boards**: the kanban is now the landing view, and Kanban / Pinned /
   Commit board gained the same FEATs ▾ checkbox dropdown as the Gantt
   (`featIds` param, `-1` sentinel, per-tab exports honor it).
+
+### 17.8 MCP integration (December 2026)
+
+Chia speaks the Model Context Protocol, so Claude Code / Claude Desktop / any
+MCP host drives the planner through typed tools instead of raw HTTP:
+
+- **Two transports, one registry** (`src/mcp/tools.ts`, zero-dependency):
+  a stateless streamable-HTTP endpoint `POST /mcp` inside the app (Fastify
+  inject, no network hop; GET/DELETE → 405) and a stdio twin (`npm run mcp`,
+  `CHIA_URL` env). Registry parity is test-enforced.
+- **39 tools** covering the whole public API — discovery (`list_sheets`,
+  `get_rows`, `resolve_key`, close gate, predecessor candidates), sheet/row
+  CRUD with `fields{}` and required-field enforcement, stage/commit/blocked/
+  pin/labels/links, spawns + skip, comments + the standup tick, scheduling +
+  dependencies, boards (with `featIds`/`commit`/`summary`), gantt, story,
+  exports, Jira payloads/mapping/required-fields, git status/commits.
+- **Jira-key addressing everywhere**: `key`/`parentKey`/`succKey`/`predKey`
+  take issue keys, sheet short codes or sheet names, resolved through
+  `GET /api/resolve` (case-insensitive). Ids never have to leave the app.
+- API failures surface as readable `isError` tool results (the nesting rule,
+  the named cycle), never protocol errors. Admin mutations are deliberately
+  NOT exposed, and no tool returns credential material.
+- Full reference: `docs/MCP.md`.
+
+### 17.9 Board & Gantt refinements (December 2026)
+
+- **Kanban dashboard strip**: stat tiles above the columns — Total, one tile
+  per stage (stage-colored), Done-% (done + testing done + automation done),
+  and Blocked / Date missed / Due soon tiles when nonzero. Numbers always
+  describe the FILTERED view; `/api/board` returns the same `summary` block
+  for API/MCP consumers. Collapsible like Top items (▸/▾, persisted), with a
+  one-line peek ("10 total · 60% done · 1 blocked") when collapsed.
+- **Savable Commit filter**: ✓ Committed / ○ Deferred / — Blank checkboxes on
+  the Kanban, Pinned and Commit boards (`commit=` param everywhere incl.
+  exports). An explicit choice overrides each board's default — the kanban's
+  committed-only rule and the pinned board's any-state rule. Persisted in
+  `chia.filters.v1`; "clear all" resets to defaults.
+- **Gantt toolbar simplification**: the Critical path and Slack toggles and
+  the manual colour switcher (per-stage / per-owner modes) were removed as
+  redundant. Critical-path highlighting is always on; bar colour follows the
+  scope automatically (per FEAT inside one epic, per EPIC in the global
+  rollup) with the legend matching; only the Dependencies overlay remains a
+  toggle, next to day/week/month zoom.

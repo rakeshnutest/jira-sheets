@@ -65,6 +65,7 @@ const S = {
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
   epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
+  dashCollapsed: localStorage.getItem('dashCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
@@ -2164,24 +2165,47 @@ async function viewKanban(opts = {}) {
   // Totals follow the active filters, so it always describes what is shown.
   if (!pinnedBoard && d.summary) {
     const sm = d.summary
-    const dash = el('div', 'dashstrip')
-    const tile = (n, label, cls = '', title = '') => {
-      const t = el('div', 'dtile' + (cls ? ' ' + cls : ''))
-      if (title) t.title = title
-      t.append(el('div', 'dnum', String(n)), el('div', 'dlbl', label))
-      return t
+    const wrap = el('div', 'dashwrap' + (S.dashCollapsed ? ' collapsed' : ''))
+    const head = el('div', 'dash-head')
+    const tw = el('button', 'ti-twist', S.dashCollapsed ? '▸' : '▾')
+    tw.title = S.dashCollapsed ? 'Expand the dashboard' : 'Collapse the dashboard'
+    head.append(tw, el('span', 'ti-title', '📊 Dashboard'))
+    // Collapsed, the headline numbers survive on one line.
+    if (S.dashCollapsed) {
+      const bits = [`${sm.total} total`, `${sm.donePct}% done`]
+      if (sm.blocked) bits.push(`${sm.blocked} blocked`)
+      if (sm.overdue) bits.push(`${sm.overdue} date missed`)
+      head.append(el('span', 'ti-peek', bits.join(' · ')))
     }
-    dash.append(tile(sm.total, 'Total', 'dt-total', 'Cards shown under the current filters'))
-    for (const st of Object.keys(sm.byStage)) {
-      const t = tile(sm.byStage[st], STAGE_LABEL[st] ?? st, 'dt-stage')
-      t.style.borderTopColor = `var(--s-${st}-br, var(--border))`
-      dash.append(t)
+    const toggle = () => {
+      S.dashCollapsed = !S.dashCollapsed
+      localStorage.setItem('dashCollapsed', S.dashCollapsed ? '1' : '0')
+      go(S.view)
     }
-    dash.append(tile(sm.donePct + '%', 'Done', 'dt-total', 'done + testing done + automation done, as a share of shown cards'))
-    if (sm.blocked) dash.append(tile(sm.blocked, 'Blocked', 'dt-bad'))
-    if (sm.overdue) dash.append(tile(sm.overdue, 'Date missed', 'dt-bad'))
-    if (sm.dueSoon) dash.append(tile(sm.dueSoon, 'Due soon', 'dt-warn'))
-    $('#view').append(dash)
+    tw.onclick = toggle
+    head.onclick = (e) => { if (e.target === head || e.target.classList.contains('ti-title') || e.target.classList.contains('ti-peek')) toggle() }
+    wrap.append(head)
+    if (!S.dashCollapsed) {
+      const dash = el('div', 'dashstrip')
+      const tile = (n, label, cls = '', title = '') => {
+        const t = el('div', 'dtile' + (cls ? ' ' + cls : ''))
+        if (title) t.title = title
+        t.append(el('div', 'dnum', String(n)), el('div', 'dlbl', label))
+        return t
+      }
+      dash.append(tile(sm.total, 'Total', 'dt-total', 'Cards shown under the current filters'))
+      for (const st of Object.keys(sm.byStage)) {
+        const t = tile(sm.byStage[st], STAGE_LABEL[st] ?? st, 'dt-stage')
+        t.style.borderTopColor = `var(--s-${st}-br, var(--border))`
+        dash.append(t)
+      }
+      dash.append(tile(sm.donePct + '%', 'Done', 'dt-total', 'done + testing done + automation done, as a share of shown cards'))
+      if (sm.blocked) dash.append(tile(sm.blocked, 'Blocked', 'dt-bad'))
+      if (sm.overdue) dash.append(tile(sm.overdue, 'Date missed', 'dt-bad'))
+      if (sm.dueSoon) dash.append(tile(sm.dueSoon, 'Due soon', 'dt-warn'))
+      wrap.append(dash)
+    }
+    $('#view').append(wrap)
   }
   $('#view').append(host)
 }

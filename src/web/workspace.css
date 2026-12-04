@@ -394,3 +394,8 @@ tr.overdue td.mono{color:var(--blocked-fg)}
 .dt-bad{border-top-color:var(--blocked-br)}
 .dt-bad .dnum{color:var(--blocked-br)}
 .dt-warn{border-top-color:#d4a72c}
+.dashwrap{padding:0}
+.dash-head{display:flex;align-items:center;gap:8px;padding:6px 12px 0;cursor:pointer;font-size:12px}
+.dashwrap.collapsed .dash-head{padding-bottom:6px}
+.dash-head .ti-peek{opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dashwrap .dashstrip{padding-top:4px}

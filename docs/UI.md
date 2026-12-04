@@ -66,7 +66,9 @@ A **dashboard strip** sits above the columns: Total, a tile per stage
 done, each with its stage color), a Done-% tile (done + testing done +
 automation done over what is shown), and red tiles for Blocked and Date
 missed when any exist. The numbers always describe the *filtered* view, so
-narrowing to JAN-2027 gives you January's summary.
+narrowing to JAN-2027 gives you January's summary. The strip is collapsible
+(like Top items) — collapsed it keeps a one-line peek ("10 total · 60% done ·
+1 blocked"), and the choice is remembered per browser.
 
 Controls at the top:
 - **Epics ▾** and **FEATs ▾** — checkbox dropdowns; any subset. *Uncheck all*

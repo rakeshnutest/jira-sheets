@@ -244,3 +244,9 @@ test('comments can be deleted one at a time, and wholesale per row', async () =>
   assert.equal((await api(`/api/rows/${task.id}/comments`, { method: 'DELETE' })).status, 200)
   assert.equal((await api(`/api/rows/${task.id}/comments`)).json.comments.length, 0, 'row wipe empties the thread')
 })
+
+test('readyz: demo mode is a ready state, not a 503', async () => {
+  const r = await api('/readyz')
+  assert.equal(r.status, 200, 'a serving demo instance must not report itself down')
+  assert.deepEqual(r.json, { ok: true, mode: 'demo' })
+})

@@ -2,6 +2,7 @@
 import type { FastifyInstance } from 'fastify'
 import { get } from '../db/index.ts'
 import { status } from '../jira/credential.ts'
+import { isDemo } from './demo.ts'
 import { unresolved } from '../../../config/jira.instance.ts'
 
 /** Grouped map of every endpoint — the API documents itself at GET /api. */
@@ -66,9 +67,12 @@ export function registerHealth(app: FastifyInstance) {
 
   app.get('/readyz', async (_req, reply) => {
     const cred = status()
+    // Demo mode is a first-class, fully-serving state — a health checker must
+    // not mark a working demo instance down just because no Jira is attached.
+    if (isDemo()) return { ok: true, mode: 'demo' }
     if (!cred.configured) {
       return reply.code(503).send({ ok: false, reason: 'jira_not_configured', setupUrl: '/setup' })
     }
-    return { ok: true }
+    return { ok: true, mode: 'connected' }
   })
 }

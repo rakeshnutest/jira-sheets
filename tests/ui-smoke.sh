@@ -50,6 +50,7 @@ echo "UI smoke on port $PORT:"
 check "brand"             'Chia'
 check "sheet rail"        'Unified Auth'
 check "kanban is landing" 'committed work only'
+check "dashboard strip"   'dashstrip'
 check "board rendered"    'class="col'
 check "feat filter"       'FEATs:'
 check "kanban nav"        'Kanban'

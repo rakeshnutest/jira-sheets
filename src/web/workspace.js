@@ -2160,6 +2160,29 @@ async function viewKanban(opts = {}) {
   }
   $('#view').innerHTML = ''
   if (strip) $('#view').append(strip)
+  // The dashboard: one glance answers "how much, and where is it stuck".
+  // Totals follow the active filters, so it always describes what is shown.
+  if (!pinnedBoard && d.summary) {
+    const sm = d.summary
+    const dash = el('div', 'dashstrip')
+    const tile = (n, label, cls = '', title = '') => {
+      const t = el('div', 'dtile' + (cls ? ' ' + cls : ''))
+      if (title) t.title = title
+      t.append(el('div', 'dnum', String(n)), el('div', 'dlbl', label))
+      return t
+    }
+    dash.append(tile(sm.total, 'Total', 'dt-total', 'Cards shown under the current filters'))
+    for (const st of Object.keys(sm.byStage)) {
+      const t = tile(sm.byStage[st], STAGE_LABEL[st] ?? st, 'dt-stage')
+      t.style.borderTopColor = `var(--s-${st}-br, var(--border))`
+      dash.append(t)
+    }
+    dash.append(tile(sm.donePct + '%', 'Done', 'dt-total', 'done + testing done + automation done, as a share of shown cards'))
+    if (sm.blocked) dash.append(tile(sm.blocked, 'Blocked', 'dt-bad'))
+    if (sm.overdue) dash.append(tile(sm.overdue, 'Date missed', 'dt-bad'))
+    if (sm.dueSoon) dash.append(tile(sm.dueSoon, 'Due soon', 'dt-warn'))
+    $('#view').append(dash)
+  }
   $('#view').append(host)
 }
 

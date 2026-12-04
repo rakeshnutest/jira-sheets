@@ -596,6 +596,20 @@ export function registerData(app: FastifyInstance) {
         }
         return true
       })
+      // The at-a-glance dashboard: totals per stage plus the states that need
+      // eyes (blocked, overdue). Computed over what the filters actually show.
+      const doneLike = ['done', 'testing_done', 'automation_done']
+      const summary = {
+        total: visible.length,
+        byStage: Object.fromEntries(STAGES.map((st) => [st, visible.filter((r) => r.stage === st).length])),
+        blocked: visible.filter((r) => r.blocked).length,
+        overdue: visible.filter((r) => r.overdue).length,
+        dueSoon: visible.filter((r) => r.dueSoon).length,
+        updated: visible.filter((r) => r.commentedSinceClear).length,
+        donePct: visible.length
+          ? Math.round((visible.filter((r) => doneLike.includes(r.stage ?? '')).length / visible.length) * 100)
+          : 0,
+      }
       return {
         columns: STAGES.map((s) => ({
           id: s,
@@ -604,6 +618,7 @@ export function registerData(app: FastifyInstance) {
           rows: visible.filter((r) => r.stage === s)
             .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
         })),
+        summary,
         committedOnly: wantCommit.length === 0,
         commit: wantCommit,
         scope: ids.length ? 'selection' : 'workbook',

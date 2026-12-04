@@ -228,7 +228,9 @@ epic's contents. Ancestors/descendants are pre-excluded.
 ## Boards & Gantt
 
 ### `GET /api/board`
-Kanban: six stage columns `{ id, label, rows: [card…] }`. Only **committed**
+Kanban: six stage columns `{ id, label, rows: [card…] }`, plus a `summary`
+block computed over the filtered set — `{ total, byStage, blocked, overdue,
+dueSoon, updated, donePct }` — which powers the dashboard strip. Only **committed**
 rows (that is the board's reason to exist — there is no "show everything"
 escape hatch). Query params:
 - `sheetIds=41,44` — any checked subset of epics; empty = all; **`-1` = explicitly none** (the "Uncheck all" sentinel — returns empty columns rather than falling back to "all")

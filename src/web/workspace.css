@@ -383,3 +383,14 @@ tr.overdue td.mono{color:var(--blocked-fg)}
 .tb.danger{background:var(--blocked-bg);color:var(--blocked-fg);border-color:var(--blocked-br);font-weight:600}
 .tb.danger:hover{background:var(--blocked-br);color:#fff;border-color:transparent}
 .empty{padding:34px;text-align:center;color:var(--fg-mute);font-size:13px}
+
+/* ---------- Kanban dashboard strip ---------- */
+.dashstrip{display:flex;gap:8px;flex-wrap:wrap;padding:8px 12px 2px}
+.dtile{background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--border);
+  border-radius:8px;padding:6px 14px 7px;min-width:84px;text-align:center}
+.dtile .dnum{font-size:20px;font-weight:700;line-height:1.2;font-variant-numeric:tabular-nums}
+.dtile .dlbl{font-size:11px;opacity:.75;white-space:nowrap}
+.dt-total{border-top-color:var(--accent)}
+.dt-bad{border-top-color:var(--blocked-br)}
+.dt-bad .dnum{color:var(--blocked-br)}
+.dt-warn{border-top-color:#d4a72c}

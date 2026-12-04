@@ -59,8 +59,16 @@ Overdue rows get a red *date missed* accent; near-due rows a soft warning.
 
 ## Kanban board
 
-Six stage columns of **committed** cards. This is the landing page. Controls
-at the top:
+Six stage columns of **committed** cards. This is the landing page.
+
+A **dashboard strip** sits above the columns: Total, a tile per stage
+(To start / In progress / Done / Testing pending / Testing done / Automation
+done, each with its stage color), a Done-% tile (done + testing done +
+automation done over what is shown), and red tiles for Blocked and Date
+missed when any exist. The numbers always describe the *filtered* view, so
+narrowing to JAN-2027 gives you January's summary.
+
+Controls at the top:
 - **Epics ▾** and **FEATs ▾** — checkbox dropdowns; any subset. *Uncheck all*
   genuinely means none (the board goes empty; it never silently falls back to
   "all"). The same FEAT dropdown exists on the Pinned and Commit boards, and

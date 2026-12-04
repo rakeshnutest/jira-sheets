@@ -522,3 +522,20 @@ test('commit filter on all boards: explicit states override defaults and are hon
   // junk values are ignored, not an error
   assert.equal((await api('/api/board?commit=bogus')).json.committedOnly, true)
 })
+
+test('board summary powers the kanban dashboard and matches the columns exactly', async () => {
+  const d = (await api('/api/board')).json
+  assert.ok(d.summary, 'summary present')
+  const colCounts = Object.fromEntries(d.columns.map(c => [c.id, c.rows.length]))
+  assert.deepEqual(d.summary.byStage, colCounts, 'per-stage counts equal the column contents')
+  assert.equal(d.summary.total, d.columns.reduce((n, c) => n + c.rows.length, 0))
+  const all = d.columns.flatMap(c => c.rows)
+  assert.equal(d.summary.blocked, all.filter(r => r.blocked).length)
+  assert.equal(d.summary.overdue, all.filter(r => r.overdue).length)
+  const doneLike = all.filter(r => ['done', 'testing_done', 'automation_done'].includes(r.stage)).length
+  assert.equal(d.summary.donePct, all.length ? Math.round(doneLike / all.length * 100) : 0)
+
+  // the summary follows the filters — commit override changes the base set
+  const blank = (await api('/api/board?commit=blank')).json
+  assert.equal(blank.summary.total, blank.columns.reduce((n, c) => n + c.rows.length, 0), 'summary recomputed under filters')
+})

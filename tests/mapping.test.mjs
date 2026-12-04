@@ -288,3 +288,115 @@ test('payloads: groups make multi-call expansion explicit (create task + link = 
   assert.ok(groupOps.some(o => o.op === 'comment' && /pull\/9/.test(JSON.stringify(o.body))), 'link rides as the comment call')
   assert.ok(Array.isArray(p.json.skipped), 'skip report present')
 })
+
+/* ================= Part 3: more compiler edges ================= */
+
+test('compiler: FEAT duration is skipped with the rollup reason; feat body has no reviewer', () => {
+  const { ops, skipped } = compileRow({
+    ...baseInput,
+    row: {
+      ...baseRow, level: 'feat', start: '2026-12-07', end: '2026-12-11',
+      values: { reviewer: { name: 'rev' } }, // task-only rule — no feat mapping
+    },
+  })
+  const create = ops.find(o => o.op === 'create')
+  assert.ok(!('__TODO_CF_REVIEWER__' in create.body.fields), 'reviewer has no FEAT rule → not in body')
+  assert.ok(skipped.some(x => x.chia === 'duration' && /derived from its children/.test(x.reason)))
+})
+
+test('compiler: flipping predecessors to issuelink emits one POST /issueLink per edge', () => {
+  const custom = MAPPING.map(r => r.chia === 'predecessors'
+    ? { ...r, to: { kind: 'issuelink', linkType: 'Blocks' } } : r)
+  const { ops } = compileRow({
+    ...baseInput, mapping: custom,
+    row: {
+      ...baseRow, issueKey: 'PROJ-470', dirty: 1, dirtyFields: [],
+      predecessors: [
+        { issueKey: 'PROJ-459', serial: 3, type: 'FS', lag: 0 },
+        { issueKey: null, serial: 5, type: 'SS', lag: 2 },
+      ],
+    },
+  })
+  const links = ops.filter(o => o.op === 'issuelink')
+  assert.equal(links.length, 2, 'one call per predecessor')
+  assert.equal(links[0].path, '/rest/api/2/issueLink')
+  assert.deepEqual(links[0].body.type, { name: 'Blocks' })
+  assert.equal(links[0].body.inwardIssue.key, 'PROJ-459')
+  assert.equal(links[1].body.inwardIssue.key, '__TODO_KEY_OF_SERIAL_5__', 'unsynced predecessor flagged')
+  assert.match(links[1].note, /SS\+2d/, 'lossy mirror is called out')
+})
+
+test('compiler: a link retargeted to a customfield becomes a PUT, not a comment', () => {
+  const custom = MAPPING.map(r => (r.chia === 'links' && r.linkType === 'design')
+    ? { ...r, to: { kind: 'customfield', id: '__TODO_CF_PRD_LINK__' } } : r)
+  const { ops } = compileRow({
+    ...baseInput, mapping: custom,
+    row: {
+      ...baseRow, level: 'epic', issueKey: 'PROJ-450', dirty: 1, dirtyFields: ['links'],
+      values: { links: [{ type: 'design', url: 'https://docs/prd' }] },
+    },
+  })
+  const put = ops.find(o => o.op === 'update' && o.chiaFields.includes('links(design)'))
+  assert.ok(put, 'design link → field update call')
+  assert.equal(put.body.fields['__TODO_CF_PRD_LINK__'], 'https://docs/prd')
+  assert.ok(!ops.some(o => o.op === 'comment'), 'no comment emitted for it')
+})
+
+test('compiler: co-owner (no Jira field) rides as its own comment call', () => {
+  const { ops } = compileRow({
+    ...baseInput,
+    row: { ...baseRow, values: { co_owner: { name: 'bpatel', displayName: 'B. Patel' } } },
+  })
+  const c = ops.find(o => o.op === 'comment' && o.chiaFields.includes('co_owner'))
+  assert.ok(c, 'co_owner → comment')
+  assert.equal(c.body.body, 'Co-owner: B. Patel')
+})
+
+test('compiler: label templates hyphenate whitespace (Jira rejects spaces in labels)', () => {
+  const { ops } = compileRow({
+    ...baseInput,
+    row: { ...baseRow, values: { subcomponent: { value: 'Core Auth' } } },
+  })
+  const f = ops.find(o => o.op === 'create').body.fields
+  assert.ok(f.labels.includes('sub-Core-Auth'), 'space → hyphen inside the generated label')
+})
+
+test('compiler: update body is lean — fields only, no project/issuetype/epic plumbing', () => {
+  const { ops } = compileRow({
+    ...baseInput,
+    row: { ...baseRow, issueKey: 'PROJ-460', dirty: 1, dirtyFields: ['priority'], values: { priority: { value: 'Low' } } },
+  })
+  const upd = ops.find(o => o.op === 'update')
+  assert.equal(upd.method, 'PUT')
+  assert.equal(upd.path, '/rest/api/2/issue/PROJ-460')
+  assert.ok(!('project' in upd.body.fields) && !('issuetype' in upd.body.fields))
+  assert.ok(!('__TODO_CF_EPIC_LINK__' in upd.body.fields), 'epic link only on create')
+})
+
+test('compiler: epic create sets Epic Name, never Epic Link', () => {
+  const { ops } = compileRow({
+    ...baseInput,
+    row: { ...baseRow, level: 'epic', issueKey: null },
+  })
+  const f = ops.find(o => o.op === 'create').body.fields
+  assert.equal(f['__TODO_CF_EPIC_NAME__'], 'Build the thing')
+  assert.ok(!('__TODO_CF_EPIC_LINK__' in f), 'an epic does not link to itself')
+})
+
+test('compiler: template fill drops unknown slots to empty, never "{undefined}"', () => {
+  const custom = MAPPING.map(r => (r.chia === 'links' && !r.linkType)
+    ? { ...r, to: { kind: 'comment', template: '{type}: {url} {nonexistent}' } } : r)
+  const { ops } = compileRow({
+    ...baseInput, mapping: custom,
+    row: { ...baseRow, values: { links: [{ type: 'pr', url: 'https://x' }] } },
+  })
+  const c = ops.find(o => o.op === 'comment')
+  assert.equal(c.body.body, 'pr: https://x ')
+  assert.ok(!c.body.body.includes('undefined'))
+})
+
+test('requiredFieldsFor: required:true on an unscoped rule applies to any level asked', () => {
+  const rules = [{ chia: 'owner', to: { kind: 'namefield', id: 'assignee' }, required: true }]
+  assert.deepEqual(requiredFieldsFor('task', rules), ['owner'])
+  assert.deepEqual(requiredFieldsFor('epic', rules), ['owner'])
+})

@@ -85,3 +85,45 @@ test('workingDaysInclusive is the inverse of addWorkingDays', () => {
 test('workingDaysInclusive: weekend-only span counts zero', () => {
   assert.equal(workingDaysInclusive(parse('2026-01-10'), parse('2026-01-11'), CAL), 0)
 })
+
+/* ---------------- edge cases ---------------- */
+
+test('addWorkingDays with 0 or negative days = next working day (milestone)', () => {
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 0, CAL)), '2026-01-05')  // Mon stays
+  assert.equal(iso(addWorkingDays(parse('2026-01-10'), 0, CAL)), '2026-01-12')  // Sat → Mon
+  assert.equal(iso(addWorkingDays(parse('2026-01-10'), -3, CAL)), '2026-01-12')
+})
+
+test('addWorkingDays starting on a weekend counts from the next working day', () => {
+  // Sat + 2d → Mon, Tue... inclusive: Mon=1, Tue=2 → Tue
+  assert.equal(iso(addWorkingDays(parse('2026-01-10'), 2, CAL)), '2026-01-13')
+})
+
+test('subWorkingDays steps over a holiday', () => {
+  // 2 working days before Fri 01-09 with Thu 01-08 off: Wed(1), Tue(2) → Tue 01-06
+  assert.equal(iso(subWorkingDays(parse('2026-01-09'), 2, CAL_EX)), '2026-01-06')
+})
+
+test('wdDiff respects a working-Saturday exception', () => {
+  // Fri 01-09 → Mon 01-12 normally 1 working day between; with Sat 01-10 working it is 2
+  assert.equal(wdDiff(parse('2026-01-09'), parse('2026-01-12'), CAL_EX), 2)
+})
+
+test('elapsed-day unit: inclusive count matches elapsed arithmetic', () => {
+  const end = addWorkingDays(parse('2026-01-09'), 4, CAL, 'ed') // Fri + 4ed → Mon
+  assert.equal(iso(end), '2026-01-12')
+  assert.equal(workingDaysInclusive(parse('2026-01-09'), end, CAL, 'ed'), 4, 'ed round-trip')
+})
+
+test('a calendar with a Mon–Sat working week', () => {
+  const SIX = { workingDays: new Set([1, 2, 3, 4, 5, 6]), exceptions: new Map() }
+  assert.equal(isWorking(parse('2026-01-10'), SIX), true, 'Saturday works')
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 6, SIX)), '2026-01-10', 'Mon + 6d = Sat')
+})
+
+test('long span: 60 working days crosses 12 weekends exactly', () => {
+  const end = addWorkingDays(parse('2026-01-05'), 60, CAL)
+  assert.equal(workingDaysInclusive(parse('2026-01-05'), end, CAL), 60)
+  // 60 working days from a Monday = 12 whole weeks − 1 day
+  assert.equal(iso(end), '2026-03-27')
+})

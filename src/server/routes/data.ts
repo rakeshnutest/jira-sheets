@@ -317,8 +317,10 @@ export function registerData(app: FastifyInstance) {
 
       let spawn: { templates: Array<{ id: string; summary: string; owner: string | null }> } | null = null
       if (stage === 'done' && r.level !== 'feat') {
+        // 'skipped' counts: a deliberate "no follow-ups" must silence the
+        // offer, or spawn-skip would be decorative (found by tests/api2).
         const already = all<{ template_id: string }>(
-          "SELECT template_id FROM spawn_record WHERE source_row_id=? AND status IN ('done','inflight')", id,
+          "SELECT template_id FROM spawn_record WHERE source_row_id=? AND status IN ('done','inflight','skipped')", id,
         ).map((x) => x.template_id)
         const pending = (['testing', 'automation'] as const).filter((t) => !already.includes(t))
         if (pending.length && !r.spawn_template_id) {

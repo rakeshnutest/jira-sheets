@@ -8,7 +8,8 @@ scheduling, commit gating, auto-spawned QA follow-ups, and full export.
 
 Full design: **[docs/SPEC.md](docs/SPEC.md)** (17 sections — §17 is the as-built
 record). API reference: **[docs/API.md](docs/API.md)**. UI guide:
-**[docs/UI.md](docs/UI.md)**. Section numbers
+**[docs/UI.md](docs/UI.md)**. MCP integration:
+**[docs/MCP.md](docs/MCP.md)**. Section numbers
 below refer to it.
 
 ---
@@ -102,6 +103,7 @@ npm run typecheck              # tsc --noEmit
 npm test                       # unit + API suite (boots a throwaway server)
 npm run test:ui                # renders the SPA in headless Chrome, asserts the shell
 npm run test:all               # both
+npm run mcp                    # MCP stdio server (or just POST /mcp on the app)
 ./uninstall.sh                 # stop + remove .env, KEEPS data/
 ./uninstall.sh --purge         # also delete data/ (asks for confirmation)
 ```
@@ -163,6 +165,8 @@ config/jira.instance.ts           every instance-specific id (§14)
 docs/SPEC.md                      the design (+ §17 as-built)
 docs/API.md                       API reference (every endpoint)
 docs/UI.md                        per-tab UI guide
+docs/MCP.md                       MCP integration (HTTP + stdio)
+src/mcp/                          MCP tool registry + stdio server
 tests/                            unit + API suites, UI smoke
 src/server/
   index.ts                        boot, CSP, graceful shutdown

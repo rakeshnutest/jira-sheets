@@ -1,0 +1,371 @@
+/**
+ * The Chia MCP tool registry + JSON-RPC dispatcher, shared by both transports:
+ *   - stdio   (src/mcp/server.ts — `npm run mcp`)
+ *   - HTTP    (POST /mcp inside the app — src/server/routes/mcp.ts)
+ *
+ * Every tool is a thin wrapper over the HTTP API in docs/API.md, invoked
+ * through an injected `call` so the stdio server can use fetch while the
+ * in-process endpoint uses Fastify's inject (no network hop).
+ *
+ * Deliberately absent: admin mutations (KPIs, label catalog, people, fields,
+ * calendars, token rotation). Those live behind the admin session — the one
+ * enforced auth boundary in the app — and the MCP surface is unauthenticated
+ * like the rest of it. Catalog reads are available via list_sheets.
+ */
+
+export type Call = (method: string, path: string, body?: unknown) => Promise<unknown>
+
+export type Tool = {
+  description: string
+  inputSchema: Record<string, unknown>
+  run: (a: Record<string, unknown>) => Promise<unknown>
+}
+
+const obj = (props: Record<string, unknown>, required: string[] = []) =>
+  ({ type: 'object', properties: props, required, additionalProperties: false })
+const str = (description: string, extra: Record<string, unknown> = {}) => ({ type: 'string', description, ...extra })
+const num = (description: string) => ({ type: 'number', description })
+const bool = (description: string) => ({ type: 'boolean', description })
+
+const qs = (pairs: Record<string, unknown>) => {
+  const p = Object.entries(pairs).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  return p.length ? '?' + p.map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&') : ''
+}
+
+export function buildTools(call: Call): Record<string, Tool> {
+  return {
+    /* ---------- discover ---------- */
+    list_sheets: {
+      description: 'List every sheet (one sheet = one EPIC) plus the stage pipeline, people, label catalog, KPIs, custom fields and the nesting rules. Start here.',
+      inputSchema: obj({}),
+      run: () => call('GET', '/api/app/bootstrap'),
+    },
+    get_rows: {
+      description: 'Full hydrated row tree of one sheet: levels, stages, tri-state commit, dates, predecessors (the driving one flagged), labels, comment status, overdue flags, inherited component values.',
+      inputSchema: obj({ sheetId: num('Sheet id from list_sheets') }, ['sheetId']),
+      run: (a) => call('GET', `/api/sheets/${a['sheetId']}/rows`),
+    },
+    get_close_gate: {
+      description: 'Check whether a row may be marked Done: needs one code link (gerrit/commit/pr) or a design link. Returns each rule’s pass/fail.',
+      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
+      run: (a) => call('GET', `/api/rows/${a['rowId']}/close-gate`),
+    },
+    get_predecessor_candidates: {
+      description: 'Rows a given row may depend on, grouped (same FEAT / same EPIC / other epics). Ancestors and descendants are pre-excluded.',
+      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
+      run: (a) => call('GET', `/api/rows/${a['rowId']}/predecessor-candidates`),
+    },
+
+    /* ---------- sheets ---------- */
+    create_sheet: {
+      description: 'Create a sheet (a new EPIC). It is born with its EPIC row and inherits the configured component/sub-component.',
+      inputSchema: obj({ name: str('Epic name'), epicKey: str('Existing Jira epic key to attach (optional)') }, ['name']),
+      run: (a) => call('POST', '/api/sheets', { name: a['name'], epicKey: a['epicKey'] }),
+    },
+    rename_sheet: {
+      description: 'Rename a sheet (the epic keeps its rows, serials and colors).',
+      inputSchema: obj({ sheetId: num('Sheet id'), name: str('New name') }, ['sheetId', 'name']),
+      run: (a) => call('PATCH', `/api/sheets/${a['sheetId']}`, { name: a['name'] }),
+    },
+    delete_sheet: {
+      description: 'Archive a sheet and everything in it.',
+      inputSchema: obj({ sheetId: num('Sheet id') }, ['sheetId']),
+      run: (a) => call('DELETE', `/api/sheets/${a['sheetId']}`),
+    },
+
+    /* ---------- rows ---------- */
+    create_row: {
+      description: 'Create a row. Nesting law (server-enforced): EPIC→FEAT only, FEAT→TASK/SUBTASK, TASK→SUBTASK. FEATs take no duration (they roll up from children).',
+      inputSchema: obj({
+        sheetId: num('Sheet id'),
+        level: str('Row level', { enum: ['feat', 'task', 'subtask'] }),
+        parentRowId: num('Parent row id (the EPIC row for a FEAT, a FEAT for a task…)'),
+        summary: str('Row summary'),
+        description: str('Optional description'),
+        duration: num('Working days (tasks/subtasks only; default 5)'),
+      }, ['sheetId', 'level', 'parentRowId', 'summary']),
+      run: (a) => call('POST', '/api/rows', a),
+    },
+    delete_row: {
+      description: 'Soft-delete a row (restorable in the database).',
+      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
+      run: (a) => call('DELETE', `/api/rows/${a['rowId']}`),
+    },
+    update_text: {
+      description: 'Update a row’s summary and/or description.',
+      inputSchema: obj({ rowId: num('Row id'), summary: str('New summary'), description: str('New description') }, ['rowId']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/text`, { summary: a['summary'], description: a['description'] }),
+    },
+    update_cell: {
+      description: 'Set any column value on a row (priority, owner, component, KPI, custom fields…). null clears the cell so sheet/epic-level inheritance resumes.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        fieldKey: str('Field key, e.g. priority, owner, co_owner, reviewer, component, subcomponent, kpi_alignment, or a custom field key'),
+        value: { description: 'New value; null to clear (inheritance resumes)' },
+      }, ['rowId', 'fieldKey']),
+      run: (a) => call('PATCH', '/api/cells', { rowId: a['rowId'], fieldKey: a['fieldKey'], value: a['value'] ?? null }),
+    },
+    set_stage: {
+      description: 'Move a row through the pipeline (to_start → in_progress → done → testing_pending → testing_done → automation_done). "done" is close-gated (add_link first) and returns a spawn offer for Testing/Automation follow-ups.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        stage: str('Target stage', { enum: ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] }),
+        override: bool('Bypass the close gate (explicit override)'),
+      }, ['rowId', 'stage']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/stage`, { stage: a['stage'], override: a['override'] }),
+    },
+    set_commit: {
+      description: 'Tri-state commit: committed (reaches the kanban board), deferred, or blank (undecided). Only committed rows appear on the kanban.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        state: str('Commit state', { enum: ['committed', 'deferred', 'blank'] }),
+      }, ['rowId', 'state']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/commit`,
+        { committed: a['state'] === 'committed' ? true : a['state'] === 'deferred' ? false : null }),
+    },
+    set_blocked: {
+      description: 'Mark/unmark a row blocked (red state everywhere it appears).',
+      inputSchema: obj({ rowId: num('Row id'), blocked: bool('true to block') }, ['rowId', 'blocked']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/blocked`, { blocked: a['blocked'] }),
+    },
+    pin_row: {
+      description: 'Pin/unpin a card. Pinned cards float and populate the Pinned board regardless of commit state.',
+      inputSchema: obj({ rowId: num('Row id'), pinned: bool('true to pin') }, ['rowId', 'pinned']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/pin`, { pinned: a['pinned'] }),
+    },
+    set_labels: {
+      description: 'Add/remove labels on a row. Labels must exist in the admin catalog (e.g. JAN-2027); offenders are reported in `rejected`, not applied.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        add: { type: 'array', items: { type: 'string' }, description: 'Labels to add' },
+        remove: { type: 'array', items: { type: 'string' }, description: 'Labels to remove' },
+      }, ['rowId']),
+      run: (a) => call('PATCH', `/api/rows/${a['rowId']}/labels`, { add: a['add'] ?? [], remove: a['remove'] ?? [] }),
+    },
+    add_link: {
+      description: 'Attach evidence to a row — the Done close gate needs a gerrit/commit/pr or design link.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        type: str('Link type', { enum: ['gerrit', 'commit', 'pr', 'design', 'other'] }),
+        url: str('http(s) URL'),
+        title: str('Optional title'),
+      }, ['rowId', 'type', 'url']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/links`, { type: a['type'], url: a['url'], title: a['title'] }),
+    },
+    spawn_followups: {
+      description: 'Create the Testing and/or Automation follow-up tickets for a Done row. Idempotent — the spawn ledger reports duplicates as skipped.',
+      inputSchema: obj({
+        rowId: num('Source row id'),
+        testingSummary: str('Summary for the Testing ticket (omit to skip it)'),
+        automationSummary: str('Summary for the Automation ticket (omit to skip it)'),
+      }, ['rowId']),
+      run: (a) => {
+        const templates: unknown[] = []
+        if (a['testingSummary']) templates.push({ id: 'testing', summary: a['testingSummary'] })
+        if (a['automationSummary']) templates.push({ id: 'automation', summary: a['automationSummary'] })
+        if (!templates.length) throw new Error('Give testingSummary and/or automationSummary')
+        return call('POST', `/api/rows/${a['rowId']}/spawn`, { templates })
+      },
+    },
+    skip_followups: {
+      description: 'Record that Testing/Automation follow-ups are deliberately not wanted for a row, so the offer stops reappearing.',
+      inputSchema: obj({
+        rowId: num('Source row id'),
+        templates: { type: 'array', items: { type: 'string', enum: ['testing', 'automation'] }, description: 'Which to skip' },
+      }, ['rowId', 'templates']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/spawn-skip`, { templates: a['templates'] }),
+    },
+
+    /* ---------- comments / standup ---------- */
+    add_comment: {
+      description: 'Comment on a row. Always authored as the Jira service-token account (Jira DC attributes REST calls to the PAT user).',
+      inputSchema: obj({ rowId: num('Row id'), body: str('Comment text') }, ['rowId', 'body']),
+      run: (a) => call('POST', `/api/rows/${a['rowId']}/comments`, { body: a['body'] }),
+    },
+    get_comments: {
+      description: 'Read a row’s comments, newest first.',
+      inputSchema: obj({ rowId: num('Row id') }, ['rowId']),
+      run: (a) => call('GET', `/api/rows/${a['rowId']}/comments`),
+    },
+    clear_comment_status: {
+      description: 'Standup tick: mark existing comments "seen" (never deletes — rows commented afterwards show as updated). One sheet, or every sheet when sheetId is omitted.',
+      inputSchema: obj({ sheetId: num('Sheet id (omit for all sheets)') }),
+      run: (a) => a['sheetId'] != null
+        ? call('POST', `/api/sheets/${a['sheetId']}/comments/clear-status`)
+        : call('POST', '/api/comments/clear-status'),
+    },
+
+    /* ---------- scheduling ---------- */
+    set_schedule: {
+      description: 'Edit dates. Inclusive working-day math (Mon + 5d = Fri); setting end with start derives duration; weekends/holidays are skipped automatically.',
+      inputSchema: obj({
+        rowId: num('Row id'),
+        start: str('YYYY-MM-DD'),
+        end: str('YYYY-MM-DD'),
+        duration: num('Working days'),
+      }, ['rowId']),
+      run: (a) => call('PATCH', `/api/rows/${a['rowId']}/schedule`,
+        { start: a['start'], end: a['end'], duration: a['duration'] }),
+    },
+    add_dependency: {
+      description: 'Smartsheet-style predecessor: implicit FS on the predecessor’s END date; with several predecessors the LATEST drives the start. Cycles and ancestor/descendant links are refused before any write, with the loop named.',
+      inputSchema: obj({
+        succRowId: num('Successor row id'),
+        predRowId: num('Predecessor row id'),
+        type: str('Dependency type (default FS)', { enum: ['FS', 'SS', 'FF', 'SF'] }),
+        lag: num('Lag in working days'),
+      }, ['succRowId', 'predRowId']),
+      run: (a) => call('POST', '/api/dependencies', a),
+    },
+    remove_dependency: {
+      description: 'Remove a dependency by its id (each entry in a row’s predecessors[] carries it).',
+      inputSchema: obj({ dependencyId: num('Dependency id') }, ['dependencyId']),
+      run: (a) => call('DELETE', `/api/dependencies/${a['dependencyId']}`),
+    },
+    recompute_schedule: {
+      description: 'Run the full forward scheduling pass (e.g. after calendar changes).',
+      inputSchema: obj({}),
+      run: () => call('POST', '/api/schedule/recompute', {}),
+    },
+
+    /* ---------- boards / gantt / story ---------- */
+    get_board: {
+      description: 'Kanban board (committed work in six stage columns) or the Pinned board. sheetIds "-1" means explicitly none.',
+      inputSchema: obj({
+        sheetIds: str('Comma-separated sheet ids; empty = all; -1 = none'),
+        labels: str('Comma-separated labels'),
+        owners: str('Comma-separated owners'),
+        pinned: bool('true for the Pinned board'),
+      }),
+      run: (a) => call('GET', '/api/board' + qs({
+        sheetIds: a['sheetIds'], labels: a['labels'], owners: a['owners'],
+        pinned: a['pinned'] ? 1 : undefined,
+      })),
+    },
+    get_commit_board: {
+      description: 'Commit triage board: Undecided / Deferred / Committed lanes, grouped by epic.',
+      inputSchema: obj({ sheetIds: str('Comma-separated sheet ids; -1 = none'), labels: str('Comma-separated labels') }),
+      run: (a) => call('GET', '/api/commit-board' + qs({ sheetIds: a['sheetIds'], labels: a['labels'] })),
+    },
+    get_gantt: {
+      description: 'Gantt data. scope=sheet for one epic’s full task tree; scope=global for the cross-epic FEAT rollup (task deps lifted to FEATs, "via task").',
+      inputSchema: obj({
+        scope: str('sheet | global', { enum: ['sheet', 'global'] }),
+        sheetId: num('Required when scope=sheet'),
+        sheetIds: str('Global scope: comma-separated epic filter; -1 = none'),
+        featIds: str('Global scope: comma-separated FEAT filter; -1 = none'),
+        labels: str('Comma-separated labels'),
+        committedOnly: bool('Only committed rows'),
+      }, ['scope']),
+      run: (a) => call('GET', '/api/gantt' + qs({
+        scope: a['scope'], pull: a['scope'] === 'sheet' ? 'all' : 'feat',
+        sheetId: a['sheetId'], sheetIds: a['sheetIds'], featIds: a['featIds'],
+        labels: a['labels'], committedOnly: a['committedOnly'] ? 1 : undefined,
+      })),
+    },
+    get_story: {
+      description: 'The hand-written executive story shown above the kanban (max 4 lines).',
+      inputSchema: obj({}),
+      run: () => call('GET', '/api/story'),
+    },
+    add_story_line: {
+      description: 'Add one executive-story line (refused past 4 — an executive summary that grows stops being one).',
+      inputSchema: obj({ text: str('The line (≤300 chars)') }, ['text']),
+      run: (a) => call('POST', '/api/story', { text: a['text'] }),
+    },
+    edit_story_line: {
+      description: 'Rewrite one executive-story line; empty text removes it.',
+      inputSchema: obj({ storyId: num('Story line id from get_story'), text: str('New text; empty removes the line') }, ['storyId', 'text']),
+      run: (a) => call('PATCH', `/api/story/${a['storyId']}`, { text: a['text'] }),
+    },
+
+    /* ---------- export / jira / git ---------- */
+    export_data: {
+      description: 'Full-fidelity export (nothing is lost: comments, labels, dates, date-missed, tested, tri-state commit, custom columns, inheritance marks). view=board|pinned|commit exports exactly what that tab shows.',
+      inputSchema: obj({
+        format: str('Export format (default json)', { enum: ['json', 'csv', 'tsv', 'md', 'html'] }),
+        scope: str('sheet | workbook', { enum: ['sheet', 'workbook'] }),
+        sheetId: num('Required when scope=sheet'),
+        view: str('Per-tab export', { enum: ['board', 'pinned', 'commit'] }),
+        save: bool('Also write the file into ~/Downloads on the server host'),
+      }),
+      run: (a) => call('GET', '/api/export' + qs({
+        format: a['format'] ?? 'json', scope: a['scope'], sheetId: a['sheetId'],
+        view: a['view'], save: a['save'] ? 1 : undefined,
+      })),
+    },
+    get_jira_payloads: {
+      description: 'The whole local diff as ready-to-send Jira Data Center REST v2 JSON operations (method/path/body each; unresolved instance config appears as __TODO_*__ placeholders).',
+      inputSchema: obj({ save: bool('Also write the JSON into ~/Downloads on the server host') }),
+      run: (a) => call('GET', '/api/push/payloads' + qs({ save: a['save'] ? 1 : undefined })),
+    },
+    get_git_status: {
+      description: 'GitHub integration state: configured?, token fingerprint and expiry (never the token), watched repos.',
+      inputSchema: obj({}),
+      run: () => call('GET', '/api/git/status'),
+    },
+    get_git_commits: {
+      description: 'Recent commits from watched repos, linked to rows by issue key. merges=true for merge commits only.',
+      inputSchema: obj({ merges: bool('Only merge commits') }),
+      run: (a) => call('GET', '/api/git/commits' + qs({ merges: a['merges'] ? 1 : undefined })),
+    },
+  }
+}
+
+/* ---------------- shared JSON-RPC dispatcher ---------------- */
+
+export type RpcMessage = { jsonrpc?: string; id?: number | string | null; method?: string; params?: Record<string, unknown> }
+
+export const PROTOCOL_VERSION = '2024-11-05'
+
+export const SERVER_INFO = { name: 'chia', version: '1.0.0' }
+
+export const INSTRUCTIONS =
+  'Chia: a Google-Sheets-style planner over Jira Data Center. Start with list_sheets, then '
+  + 'get_rows for a sheet. Only committed rows reach the kanban board (set_commit). Marking '
+  + 'done is close-gated (add_link first) and offers Testing/Automation spawns.'
+
+/**
+ * Handle one JSON-RPC message. Returns the response object, or null for
+ * notifications (which must get no response on any transport).
+ */
+export async function handleRpc(req: RpcMessage, tools: Record<string, Tool>): Promise<Record<string, unknown> | null> {
+  const { id, method, params } = req
+  const reply = (result: unknown) => ({ jsonrpc: '2.0', id: id ?? null, result })
+  const fail = (code: number, message: string) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
+
+  switch (method) {
+    case 'initialize':
+      return reply({
+        protocolVersion: typeof params?.['protocolVersion'] === 'string' ? params['protocolVersion'] : PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO,
+        instructions: INSTRUCTIONS,
+      })
+    case 'notifications/initialized':
+    case 'notifications/cancelled':
+      return null
+    case 'ping':
+      return reply({})
+    case 'tools/list':
+      return reply({
+        tools: Object.entries(tools).map(([name, t]) => ({
+          name, description: t.description, inputSchema: t.inputSchema,
+        })),
+      })
+    case 'tools/call': {
+      const name = String(params?.['name'] ?? '')
+      const tool = tools[name]
+      if (!tool) return fail(-32602, `Unknown tool: ${name}`)
+      try {
+        const result = await tool.run((params?.['arguments'] as Record<string, unknown>) ?? {})
+        return reply({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] })
+      } catch (e) {
+        return reply({ content: [{ type: 'text', text: String((e as Error).message ?? e) }], isError: true })
+      }
+    }
+    default:
+      if (id === undefined || id === null) return null   // unknown notification: ignore
+      return fail(-32601, `Method not found: ${method}`)
+  }
+}

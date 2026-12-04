@@ -28,6 +28,12 @@ Readiness — DB open and migrated.
 ### `GET /api`
 Self-describing endpoint index, grouped exactly like this document.
 
+### `POST /mcp`
+Model Context Protocol endpoint (streamable-HTTP, stateless): POST JSON-RPC
+2.0 messages, get `application/json` back (notifications → 202). 36 typed
+tools covering this whole API — see **[docs/MCP.md](MCP.md)**. A stdio twin
+runs with `npm run mcp`.
+
 ### `GET /api/app/bootstrap`
 Everything the SPA needs to boot in one call:
 

@@ -17,6 +17,7 @@ import { registerStatic } from './routes/static.ts'
 import { registerDemo } from './routes/demo.ts'
 import { registerData } from './routes/data.ts'
 import { registerMutate } from './routes/mutate.ts'
+import { registerMcp } from './routes/mcp.ts'
 import { unresolved } from '../../config/jira.instance.ts'
 
 /**
@@ -86,6 +87,7 @@ export async function build() {
   registerMutate(app)
   registerAdmin(app)
   registerGit(app, requireAdmin)
+  registerMcp(app)   // MCP endpoint rides on everything registered above
   registerStatic(app)
 
   return app

@@ -691,41 +691,53 @@ export function registerMutate(app: FastifyInstance) {
 
   const MAX_STORY = 4
 
-  app.get('/api/story', async () => ({
-    max: MAX_STORY,
-    items: all('SELECT id, text, position FROM exec_story ORDER BY position, id'),
-  }))
+  const storyScope = (raw?: string) => (raw ?? '').trim().slice(0, 400)
+  const restackStory = (scope: string) => {
+    all<{ id: number }>('SELECT id FROM exec_story WHERE scope=? ORDER BY position, id', scope)
+      .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
+  }
 
-  app.post<{ Body: { text: string } }>('/api/story', async (req, reply) => {
+  app.get<{ Querystring: { scope?: string } }>('/api/story', async (req) => {
+    const scope = storyScope(req.query.scope)
+    return {
+      max: MAX_STORY,
+      scope,
+      items: all('SELECT id, text, position FROM exec_story WHERE scope=? ORDER BY position, id', scope),
+    }
+  })
+
+  app.post<{ Body: { text: string; scope?: string } }>('/api/story', async (req, reply) => {
     const text = (req.body?.text ?? '').trim()
     if (!text) return reply.code(400).send({ error: { code: 'empty', message: 'Write the line first' } })
-    const n = get<{ n: number }>('SELECT COUNT(*) n FROM exec_story')?.n ?? 0
+    const scope = storyScope(req.body?.scope)
+    const n = get<{ n: number }>('SELECT COUNT(*) n FROM exec_story WHERE scope=?', scope)?.n ?? 0
     if (n >= MAX_STORY) {
       return reply.code(409).send({
         error: { code: 'full', message: `The story holds ${MAX_STORY} lines. An executive summary that grows stops being one.` },
       })
     }
-    run('INSERT INTO exec_story (text, position, created_at) VALUES (?,?,?)', text.slice(0, 300), n, now())
-    return { ok: true, slot: n + 1, of: MAX_STORY }
+    run('INSERT INTO exec_story (text, position, scope, created_at) VALUES (?,?,?,?)', text.slice(0, 300), n, scope, now())
+    return { ok: true, slot: n + 1, of: MAX_STORY, scope }
   })
 
   app.patch<{ Params: { id: string }; Body: { text: string } }>('/api/story/:id', async (req, reply) => {
     const id = Number(req.params.id)
-    if (!get('SELECT 1 FROM exec_story WHERE id=?', id)) {
+    const row = get<{ scope: string }>('SELECT scope FROM exec_story WHERE id=?', id)
+    if (!row) {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such line' } })
     }
     const text = (req.body?.text ?? '').trim()
     if (!text) { run('DELETE FROM exec_story WHERE id=?', id) }   // emptied = removed
     else run('UPDATE exec_story SET text=? WHERE id=?', text.slice(0, 300), id)
-    all<{ id: number }>('SELECT id FROM exec_story ORDER BY position, id')
-      .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
+    restackStory(row.scope)
     return { ok: true, removed: !text }
   })
 
   app.delete<{ Params: { id: string } }>('/api/story/:id', async (req) => {
-    run('DELETE FROM exec_story WHERE id=?', Number(req.params.id))
-    all<{ id: number }>('SELECT id FROM exec_story ORDER BY position, id')
-      .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
+    const id = Number(req.params.id)
+    const row = get<{ scope: string }>('SELECT scope FROM exec_story WHERE id=?', id)
+    run('DELETE FROM exec_story WHERE id=?', id)
+    if (row) restackStory(row.scope)
     return { ok: true }
   })
 

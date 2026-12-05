@@ -241,6 +241,49 @@ const STATUS_FOR_STAGE: Record<string, string> = {
   automation_done: 'Resolved',
 }
 
+/** Move one issue to a named status. A missing transition is reported, not thrown. */
+export async function transitionIssue(
+  issueKey: string,
+  statusName: string,
+  transport: Transport = jiraTransport(),
+): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  const cur = await transport({
+    method: 'GET',
+    path: `/rest/api/2/issue/${encodeURIComponent(issueKey)}?fields=status,labels,summary,components,issuetype`,
+  })
+  if (cur.status < 200 || cur.status >= 300) return { ok: false, error: `Jira ${cur.status} reading ${issueKey}` }
+  const fields = (cur.json as { fields?: {
+    status?: { name?: string }
+    labels?: string[]
+    summary?: string
+    issuetype?: { name?: string }
+    components?: Array<{ name?: string }>
+  } } | null)?.fields
+  const blob = [
+    fields?.summary ?? '',
+    fields?.issuetype?.name ?? '',
+    ...(fields?.labels ?? []),
+    ...(fields?.components ?? []).map((c) => c.name ?? ''),
+  ].join(' ')
+  if (/on-?call/i.test(blob)) return { ok: true, skipped: true }
+  const remote = fields?.status?.name ?? ''
+  if (remote.toLowerCase() === statusName.toLowerCase()) return { ok: true, skipped: true }
+  const tr = await transport({
+    method: 'GET',
+    path: `/rest/api/2/issue/${encodeURIComponent(issueKey)}/transitions`,
+  })
+  const list = (tr.json as { transitions?: Array<{ id: string; name?: string; to?: { name?: string } }> } | null)?.transitions ?? []
+  const hit = list.find((t) => (t.to?.name ?? '').toLowerCase() === statusName.toLowerCase())
+  if (!hit) return { ok: false, error: `${issueKey} has no transition to ${statusName} (it is ${remote || 'unknown'})` }
+  const moved = await transport({
+    method: 'POST',
+    path: `/rest/api/2/issue/${encodeURIComponent(issueKey)}/transitions`,
+    body: { transition: { id: hit.id } },
+  })
+  if (moved.status < 200 || moved.status >= 300) return { ok: false, error: `Jira transition ${issueKey} → ${moved.status}` }
+  return { ok: true }
+}
+
 function desiredStatus(statusName: string | null, stage: string | null): string | null {
   const n = (statusName ?? '').trim()
   if (n && !/^(to start|in progress|done|testing pending|testing done|automation done)$/i.test(n)) return n

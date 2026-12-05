@@ -13,6 +13,7 @@ import { env } from '../env.ts'
 import { log, registerSecret } from '../log.ts'
 import { isDemo } from './demo.ts'
 import { extractIssueKeys } from '../gitkeys.ts'
+import { jiraReady, transitionIssue } from '../jira/live.ts'
 
 const { kek } = loadOrCreateKek(env.kek, env.kekPath)
 
@@ -133,7 +134,13 @@ type GhCommit = {
  * In a connected deployment the same advance queues a Jira transition; the
  * stage recorded here is what the push sends.
  */
-function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: number; advanced: string[]; held: string[] } {
+function looksOncall(rowId: number, summary: string | null): boolean {
+  if (/on-?call/i.test(summary ?? '')) return true
+  const labels = all<{ name: string }>('SELECT name FROM row_label WHERE row_id=?', rowId)
+  return labels.some((l) => /on-?call/i.test(l.name))
+}
+
+function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: number; advanced: string[]; held: string[]; engClose: string[] } {
   const subject = c.commit.message.split('\n')[0]!.slice(0, 300)
   const keys = extractIssueKeys(c.commit.message, c.extra)
   const merged = c.merged === true || /^merge[d ]/i.test(subject)
@@ -149,10 +156,17 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
   let linked = 0
   const advanced: string[] = []
   const held: string[] = []
+  const engClose: string[] = []
+  const landed = kind === 'pr' ? merged : true
   for (const key of keys) {
-    const row = get<{ id: number; sheet_id: number; stage: string | null; blocked: number }>(
-      'SELECT id, sheet_id, stage, blocked FROM row WHERE issue_key=? AND deleted_at IS NULL', key,
+    const row = get<{ id: number; sheet_id: number; summary: string | null; stage: string | null; blocked: number; status_name: string | null }>(
+      'SELECT id, sheet_id, summary, stage, blocked, status_name FROM row WHERE issue_key=? AND deleted_at IS NULL', key,
     )
+    if (landed && /^ENG-\d+$/.test(key)) {
+      if (row?.blocked) held.push(key)
+      else if (row && looksOncall(row.id, row.summary)) { /* oncall stays as it is */ }
+      else if ((row?.status_name ?? '').toLowerCase() !== 'closed') engClose.push(key)
+    }
     if (!row) continue
     const fid = get<{ id: number }>(
       `SELECT f.id FROM field_def f JOIN sheet s ON s.workbook_id=f.workbook_id
@@ -171,7 +185,7 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
         linked++
       }
     }
-    const advances = kind === 'pr' ? merged : true
+    const advances = landed && !/^ENG-\d+$/.test(key)
     if (advances && (row.stage === 'to_start' || row.stage === 'in_progress')) {
       if (row.blocked) {
         held.push(key)   // merged, but still flagged — a human decides
@@ -189,10 +203,43 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
       }
     }
   }
-  return { matched: keys.length > 0, linked, advanced, held }
+  return { matched: keys.length > 0, linked, advanced, held, engClose }
 }
 
-export async function parseRepo(repoId: number): Promise<{ fetched: number; matched: number; linked: number; prs: number; advanced: string[]; held: string[] }> {
+async function closeParsedEng(keys: string[]): Promise<{ closed: string[]; skipped: string[]; errors: string[] }> {
+  const closed: string[] = []
+  const skipped: string[] = []
+  const errors: string[] = []
+  if (isDemo() || !jiraReady()) return { closed, skipped, errors }
+  for (const key of [...new Set(keys)]) {
+    try {
+      const res = await transitionIssue(key, 'Closed')
+      if (!res.ok) {
+        errors.push(res.error ?? key)
+        run(`UPDATE row SET sync_state='error', sync_error=?, updated_at=? WHERE issue_key=? AND deleted_at IS NULL`,
+          (res.error ?? 'close failed').slice(0, 300), now(), key)
+        continue
+      }
+      if (res.skipped) { skipped.push(key); continue }
+      run(
+        `UPDATE row SET stage='done', status_name='Closed', status_category='done', sync_state='synced', sync_error=NULL, updated_at=?
+          WHERE issue_key=? AND deleted_at IS NULL`,
+        now(), key,
+      )
+      run(
+        'INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+        'jira.auto.git-close', 'issue', key,
+        JSON.stringify({ key, to: 'Closed' }), now(),
+      )
+      closed.push(key)
+    } catch (e) {
+      errors.push(`${key}: ${(e as Error).message}`)
+    }
+  }
+  return { closed, skipped, errors }
+}
+
+export async function parseRepo(repoId: number): Promise<{ fetched: number; matched: number; linked: number; prs: number; advanced: string[]; held: string[]; jiraClosed: string[]; jiraErrors: string[] }> {
   const repo = get<{ id: number; owner: string; name: string; last_sha: string | null }>(
     'SELECT id, owner, name, last_sha FROM git_repo WHERE id=?', repoId,
   )
@@ -208,6 +255,7 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
   let fetched = 0, matched = 0, linked = 0, prs = 0
   const advanced: string[] = []
   const held: string[] = []
+  const engClose: string[] = []
   try {
     const commits = await gh<GhCommit[]>(`/repos/${repo.owner}/${repo.name}/commits?per_page=100`, token)
     type GhPr = {
@@ -231,6 +279,7 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
         linked += eff.linked
         advanced.push(...eff.advanced)
         held.push(...eff.held)
+        engClose.push(...eff.engClose)
       }
       for (const pr of pulls) {
         prs++
@@ -249,6 +298,7 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
         linked += eff.linked
         advanced.push(...eff.advanced)
         held.push(...eff.held)
+        engClose.push(...eff.engClose)
       }
       run(
         `UPDATE git_repo SET last_parsed_at=?, last_sha=?, last_status='ok', last_error=NULL,
@@ -260,7 +310,8 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
         now(), newestSha, repo.id, repo.id, now(), repo.id,
       )
     })
-    return { fetched, matched, linked, prs, advanced, held }
+    const jira = await closeParsedEng(engClose)
+    return { fetched, matched, linked, prs, advanced, held, jiraClosed: jira.closed, jiraErrors: jira.errors }
   } catch (e) {
     markAuthFailure(e)
     run('UPDATE git_repo SET last_status=?, last_error=?, last_parsed_at=? WHERE id=?',

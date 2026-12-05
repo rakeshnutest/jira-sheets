@@ -59,6 +59,8 @@ function saveFilters() {
       commit: [...S.filters.commit],
       epics: [...S.epicSel],
       feats: [...S.featSel],
+      epicRows: [...S.epicRowSel],
+      epicRowAll: S.epicRowAll,
     }))
   } catch { /* storage full or blocked — filters just become session-only */ }
 }
@@ -74,6 +76,8 @@ function restoreFilters() {
     S.filters.commit = new Set((f.commit ?? []).filter((x) => ['committed', 'deferred', 'blank'].includes(x)))
     S.epicSel = new Set(f.epics ?? [])
     S.featSel = new Set(f.feats ?? [])
+    S.epicRowSel = new Set((f.epicRows ?? []).filter((n) => Number.isInteger(n) && n > 0))
+    S.epicRowAll = !!f.epicRowAll
   } catch { /* corrupt state is worth less than a clean start */ }
 }
 
@@ -82,7 +86,7 @@ const S = {
   ganttColor: 'feat', ganttZoom: 'week',   // colour follows scope: per FEAT in one epic, per EPIC in the rollup
   showDeps: true, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
-  epicSel: new Set(), featSel: new Set(), admPanel: 'jira', admin: false, sheetFilter: '',
+  epicSel: new Set(), featSel: new Set(), epicRowSel: new Set(), epicRowAll: false, admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
   dashCollapsed: localStorage.getItem('dashCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
@@ -393,8 +397,7 @@ async function boot() {
   S.epicSel = new Set([...S.epicSel].filter((id) => S.boot.sheets.some((x) => x.id === id)))
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
-  const componentSheets = S.boot.sheets.some((s) => s.component_id)
-  await go(componentSheets ? 'sheet' : 'kanban')
+  await go('kanban')
 }
 
 function applyRailCollapse() {
@@ -940,19 +943,18 @@ function rowTr(r, rows, custom = []) {
   txt.title = 'Double-click to edit'; txt.style.cursor = 'text'
   txt.ondblclick = () => editSummary(r, txt)
   tree.append(txt)
-  // The tick IS the standup marker: Clear comment status removes every ✓;
-  // adding a comment brings it back on that row. Old comments stay a quiet 💬.
-  const cb = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : r.comments ? '' : ' blank'),
-    r.commentedSinceClear ? '✓' : `💬${r.comments || ''}`)
+  sum.append(tree)
+  const n = r.comments || 0
+  const cb = el('button', 'epic-cmt' + (r.commentedSinceClear ? ' upd' : n ? ' has' : ''),
+    n ? `Comments ${n}` : 'Comments')
   cb.title = r.commentedSinceClear
-    ? `✓ updated for standup — commented ${r.lastCommentAt ? new Date(r.lastCommentAt).toLocaleString() : 'recently'}`
-    : r.comments
-      ? `${r.comments} comment${r.comments === 1 ? '' : 's'}, none since the last standup clear`
-      : 'No comments yet'
-  cb.onclick = () => commentsModal(r)
-  attachHover(cb, r)
-  tree.append(cb)
-  sum.append(tree); tr.append(sum)
+    ? `Updated since standup — ${n} comment${n === 1 ? '' : 's'}. Click to open.`
+    : n
+      ? `${n} comment${n === 1 ? '' : 's'}. Click to open.`
+      : 'No comments yet. Click to add one.'
+  cb.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
+  sum.append(cb)
+  tr.append(sum)
   attachHover(sum, r)
 
   const k = el('td'); k.append(el('span', 'key' + (r.issueKey ? '' : ' none'), r.issueKey ?? 'push to create'))
@@ -1187,6 +1189,13 @@ function pickOne(anchor, title, options, current, apply) {
     c.onclick = async () => { close(); await apply(null) }
     p.append(c)
   })
+}
+function knownLabels() {
+  const names = new Set((S.boot?.labels ?? []).map((l) => l.name))
+  for (const list of Object.values(S.sheetRows ?? {})) {
+    for (const r of list) for (const l of r.labels ?? []) names.add(l)
+  }
+  return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b))
 }
 function knownOwners() {
   const byName = new Map()
@@ -2540,14 +2549,86 @@ async function ensureEpicBoard() {
   return epic.id
 }
 
+function sheetEpics() {
+  return (S.sheetRows[S.sheetId] ?? []).filter((r) => r.level === 'epic')
+}
+function epicChoice() {
+  const epics = sheetEpics()
+  if (!epics.length) return []
+  if (S.epicRowAll) return epics.map((e) => e.id)
+  const picked = [...S.epicRowSel].filter((id) => epics.some((e) => e.id === id))
+  if (picked.length) return picked
+  if (S.boardEpicId && epics.some((e) => e.id === S.boardEpicId)) return [S.boardEpicId]
+  return epics.map((e) => e.id)
+}
+function epicRowFilterNode(dest) {
+  const epics = sheetEpics()
+  const chosen = new Set(epicChoice())
+  const all = epics.length > 0 && chosen.size === epics.length
+  const one = epics.find((e) => chosen.has(e.id))
+  const b = el('button', 'tb', all ? 'Epics: all ▾' : chosen.size === 1
+    ? `Epic: ${(one?.summary ?? '1').slice(0, 22)} ▾`
+    : `Epics: ${chosen.size} ▾`)
+  b.setAttribute('aria-pressed', String(!all && chosen.size > 0))
+  b.title = 'Show one epic, several, or every epic on this component'
+  b.onclick = (e) => popover(e.currentTarget, (p, close) => {
+    p.style.minWidth = '260px'
+    p.append(el('div', 'hd', 'Show epics'))
+    const apply = (next, allOn) => {
+      S.epicRowAll = allOn
+      S.epicRowSel = next
+      if (next.size === 1) {
+        const id = [...next][0]
+        S.boardEpicId = id
+        S.focusEpicId = id
+      }
+      close()
+      go(dest)
+    }
+    for (const epic of epics) {
+      const on = chosen.has(epic.id)
+      const btn = el('button')
+      btn.append(el('span', null, on ? '☑' : '☐'), el('span', null, epic.summary))
+      if (epic.issueKey) btn.append(el('span', 'key', epic.issueKey))
+      btn.onclick = () => {
+        const next = new Set(chosen)
+        if (all) {
+          next.clear()
+          for (const x of epics) if (x.id !== epic.id) next.add(x.id)
+          apply(next, false)
+        } else if (next.has(epic.id)) {
+          next.delete(epic.id)
+          apply(next, next.size === 0)
+        } else {
+          next.add(epic.id)
+          apply(next, next.size === epics.length)
+        }
+      }
+      p.append(btn)
+    }
+    p.append(el('div', 'sep'))
+    const allB = el('button', null, 'All epics')
+    allB.onclick = () => apply(new Set(), true)
+    p.append(allB)
+  })
+  return b
+}
 function featsOnEpic(feats) {
-  if (!S.boardEpicId) return feats
+  const roots = new Set(epicChoice())
+  if (!roots.size) return feats
   const ids = new Set((S.sheetRows[S.sheetId] ?? [])
-    .filter((r) => r.level === 'feat' && r.parentId === S.boardEpicId)
+    .filter((r) => r.level === 'feat' && roots.has(r.parentId))
     .map((r) => r.id))
   return feats.filter((f) => ids.has(f.id))
 }
 
+function epicScopeLabel() {
+  const epics = sheetEpics()
+  const ids = epicChoice()
+  if (!ids.length || ids.length === epics.length) return 'all epics'
+  if (ids.length === 1) return epics.find((e) => e.id === ids[0])?.summary ?? '1 epic'
+  return `${ids.length} epics`
+}
 function boardEpicName() {
   if (!S.boardEpicId) return null
   for (const list of Object.values(S.sheetRows ?? {})) {
@@ -2612,7 +2693,7 @@ async function viewCommit() {
 }
 
 function cardFor(r) {
-  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.pinned ? ' pinned' : '') + (r.committed !== 1 ? ' ghost' : ''))
+  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.pinned ? ' pinned' : ''))
   c.style.borderTopColor = featColorVar(r)
   c.draggable = true
   c.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(r.id))
@@ -2632,7 +2713,7 @@ function cardFor(r) {
   // Which FEAT this belongs to — on a board the hierarchy is otherwise invisible.
   if (r.feat) {
     const bc = el('div')
-    bc.style.cssText = 'font-size:10.5px;color:var(--fg-mute);display:flex;gap:4px;align-items:center;margin-bottom:2px'
+    bc.className = 'featline'
     const d = el('span', 'bar-dot')
     d.style.background = r.feat.color ? `var(--${r.feat.color})` : 'var(--border)'
     bc.append(d, el('span', null, r.feat.name))
@@ -2641,7 +2722,7 @@ function cardFor(r) {
   }
   if (KIND_LABEL[r.level] && r.level !== 'epic') t.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   if (r.spawnTemplate) t.append(el('span', null, '⤷ '))
-  t.append(el('span', null, `${r.issueKey ?? '—'} ${r.summary}`))
+  t.append(el('span', 'ckey', r.issueKey ?? '—'), document.createTextNode(' '), el('span', 'csum', r.summary))
   c.append(t)
   const row = el('div', 'r')
   if (r.overdue) {
@@ -2670,8 +2751,8 @@ function cardFor(r) {
     row.append(lk)
   }
   {
-    const b = el('button', 'chip' + (r.commentedSinceClear ? ' upd' : r.comments ? '' : ' blank'),
-      r.commentedSinceClear ? '✓' : `💬${r.comments || ''}`)
+    const b = el('button', 'chip cmt-mark' + (r.commentedSinceClear ? ' upd' : r.comments ? ' has' : ' blank'),
+      r.comments ? (r.commentedSinceClear ? `✓ 💬 ${r.comments}` : `💬 ${r.comments}`) : '💬')
     b.title = r.commentedSinceClear
       ? '✓ updated for standup — click to read the comment'
       : r.comments
@@ -2681,6 +2762,12 @@ function cardFor(r) {
     row.append(b)
   }
   c.append(row)
+  if (r.lastComment?.body) {
+    const note = el('button', 'cmt-preview', r.lastComment.body.replace(/\s+/g, ' ').trim())
+    note.title = `${r.lastComment.author ?? ''} — click to open comments`
+    note.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
+    c.append(note)
+  }
   attachHover(c, r)
   return c
 }
@@ -2709,8 +2796,8 @@ function filterBar(shown, total, which) {
       [{ k: 'committed', l: '\u2713 Committed' }, { k: 'deferred', l: '\u25cb Deferred' }, { k: 'blank', l: '\u2014 Blank (undecided)' }],
       (o) => o.k, (o) => o.l)
   }
-  if (which.includes('labels')) mk('labels', 'Labels', S.boot.labels, (l) => l.name, (l) => l.name + (l.is_system ? ' (system)' : ''))
-  if (which.includes('owners')) mk('owners', 'Owner', S.boot.people, (p) => p.username, (p) => p.display_name)
+  if (which.includes('labels')) mk('labels', 'Labels', knownLabels().map((name) => ({ name })), (l) => l.name, (l) => l.name)
+  if (which.includes('owners')) mk('owners', 'Owner', knownOwners(), (p) => p.name, (p) => p.displayName)
   if (which.includes('kpis')) mk('kpis', 'KPI', S.boot.kpis, (k) => k.key, (k) => k.label)
   const shownEl = el('span', null, `${shown} of ${total} shown`)
   const activeFilters = S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size + S.filters.commit.size
@@ -2729,7 +2816,8 @@ function filterBar(shown, total, which) {
 /* ======================= KANBAN ======================= */
 async function viewKanban(opts = {}) {
   const pinnedBoard = !!opts.pinned
-  if (!pinnedBoard && !await ensureEpicBoard()) {
+  if (pinnedBoard) await ensureEpicBoard()
+  else if (!await ensureEpicBoard()) {
     topbar(['⊞ Kanban', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Kanban shows that epic only.'))
@@ -2739,7 +2827,8 @@ async function viewKanban(opts = {}) {
   if (pinnedBoard) qs.set('pinned', '1')
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.boardEpicId) qs.set('epicId', String(S.boardEpicId))
+  const epicIds = epicChoice()
+  if (epicIds.length) qs.set('epicIds', epicIds.join(','))
   else if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   if (featSelParam()) qs.set('featIds', featSelParam())
   if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
@@ -2749,8 +2838,9 @@ async function viewKanban(opts = {}) {
   topbar([pinnedBoard ? '📌 Pinned board' : '⊞ Kanban',
     { el: el('span', 'ekey', pinnedBoard
       ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked${S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ', commit state ignored'}`
-      : epicSelLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : (S.boardEpicId ? ` · ${boardRows.length} on this epic` : ' · committed work only'))) },
+      : epicScopeLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ` · ${boardRows.length} shown`)) },
     'spacer',
+    { el: epicRowFilterNode(pinnedBoard ? 'pinned' : 'kanban') },
     { el: featFilterNode(featsOnEpic(d.feats ?? []), pinnedBoard ? 'pinned' : 'kanban') },
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
       title: 'One click: marks every current comment as seen. Nothing is deleted — rows commented on afterwards get their ✓ back.',
@@ -2856,8 +2946,39 @@ async function viewKanban(opts = {}) {
  * board. Not pinned cards: prose. The summary a standup opens with, owned by
  * whoever runs it.
  */
+function storyScope() {
+  const parts = []
+  const epics = sheetEpics()
+  const ids = epicChoice().slice().sort((a, b) => a - b)
+  if (ids.length && ids.length < epics.length) parts.push('epic:' + ids.join(','))
+  if (S.featSel.has(-1)) parts.push('feat:none')
+  else {
+    const feats = [...S.featSel].filter((x) => x > 0).sort((a, b) => a - b)
+    if (feats.length) parts.push('feat:' + feats.join(','))
+  }
+  if (S.filters.labels.size) parts.push('label:' + [...S.filters.labels].sort().join(','))
+  if (S.filters.owners.size) parts.push('owner:' + [...S.filters.owners].sort().join(','))
+  if (S.filters.commit.size) parts.push('commit:' + [...S.filters.commit].sort().join(','))
+  return parts.join('|')
+}
+function storyScopeLabel() {
+  const bits = []
+  const epics = sheetEpics()
+  const ids = epicChoice()
+  if (ids.length && ids.length < epics.length) bits.push(ids.length === 1
+    ? (epics.find((e) => e.id === ids[0])?.summary ?? '1 epic')
+    : `${ids.length} epics`)
+  if (S.featSel.has(-1)) bits.push('no FEATs')
+  else if ([...S.featSel].some((x) => x > 0)) bits.push(`${[...S.featSel].filter((x) => x > 0).length} FEATs`)
+  if (S.filters.labels.size) bits.push([...S.filters.labels].join(', '))
+  if (S.filters.owners.size) bits.push([...S.filters.owners].join(', '))
+  if (S.filters.commit.size) bits.push([...S.filters.commit].join('+'))
+  return bits.join(' · ')
+}
+
 async function execStoryStrip() {
-  const d = await api('/api/story').catch(() => null)
+  const scope = storyScope()
+  const d = await api('/api/story?scope=' + encodeURIComponent(scope)).catch(() => null)
   if (!d) return null
   const wrap = el('div', 'topitems' + (S.storyCollapsed ? ' collapsed' : ''))
   const head = el('div', 'ti-head')
@@ -2865,7 +2986,8 @@ async function execStoryStrip() {
   tw.title = S.storyCollapsed ? 'Expand Top items' : 'Collapse Top items'
   head.append(tw)
   head.append(el('span', 'ti-title', '📌 Top items'))
-  head.append(el('span', 'ti-count', `${d.items.length}/${d.max}`))
+  const scopeLabel = storyScopeLabel()
+  head.append(el('span', 'ti-count', `${d.items.length}/${d.max}` + (scopeLabel ? ` · ${scopeLabel}` : '')))
   // Collapsed, the first line stays readable — the headline survives.
   if (S.storyCollapsed && d.items.length) {
     head.append(el('span', 'ti-peek', d.items[0].text))
@@ -2895,7 +3017,7 @@ async function execStoryStrip() {
       try {
         if (!save) { /* nothing */ }
         else if (item) await api(`/api/story/${item.id}`, { method: 'PATCH', body: { text } })
-        else if (text) await api('/api/story', { method: 'POST', body: { text } })
+        else if (text) await api('/api/story', { method: 'POST', body: { text, scope } })
       } catch (e) { toast(e.message, 'err', 6000) }
       go('kanban')
     }
@@ -2936,24 +3058,6 @@ const DAYMS = 86400000
  *  an empty result. */
 function buildGanttFilterBar(d, shownCount) {
   const fb = el('div', 'selbar')
-  const mkPick = (label, options, sel, keyOf, labelOf) => {
-    const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
-    b.setAttribute('aria-pressed', String(sel.size > 0))
-    b.onclick = (e) => popover(e.currentTarget, (p, close) => {
-      p.append(el('div', 'hd', label))
-      for (const o of options) {
-        const k = keyOf(o)
-        const btn = el('button')
-        btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt') }
-        p.append(btn)
-      }
-      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { sel.clear(); close(); go('gantt') }; p.append(c) }
-    })
-    return b
-  }
-  fb.append(mkPick('Labels', S.boot.labels, S.filters.labels, (l) => l.name, (l) => l.name))
-  fb.append(mkPick('Owner', S.boot.people, S.filters.owners, (p2) => p2.username, (p2) => p2.display_name))
   const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
   const cnt = el('span', null, `${shownCount} bars shown${active ? ' · filtered · saved' : ''}`)
   if (active) cnt.title = 'These filters persist across tabs and reloads'
@@ -2974,15 +3078,18 @@ async function viewGantt() {
     return
   }
   S.ganttColor = 'feat'
-  const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all', epicId: String(S.boardEpicId) })
+  const epicIds = epicChoice()
+  const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
+  if (epicIds.length) qs.set('epicIds', epicIds.join(','))
   if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
   const d = await api('/api/gantt?' + qs)
   topbar(['▭ Gantt',
-    { el: el('span', 'ekey', `${boardEpicName() ?? 'Epic'} · this epic only`) },
+    { el: el('span', 'ekey', epicScopeLabel()) },
     'spacer',
+    { el: epicRowFilterNode('gantt') },
     { el: featFilterNode(featsOnEpic(d.feats ?? [])) },
     { label: '⊞ Kanban items', pressed: S.ganttKanbanOnly,
       title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
@@ -2998,6 +3105,30 @@ async function viewGantt() {
     const b = el('button', 'tb', 'Dependencies'); b.setAttribute('aria-pressed', String(S.showDeps))
     b.onclick = () => { S.showDeps = !S.showDeps; go('gantt') }; bar.append(b)
   }
+  const pick = (label, options, sel, keyOf, labelOf) => {
+    const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
+    b.setAttribute('aria-pressed', String(sel.size > 0))
+    b.onclick = (e) => popover(e.currentTarget, (p, close) => {
+      p.append(el('div', 'hd', label))
+      if (!options.length) p.append(el('div', 'hd', 'None on this epic'))
+      for (const o of options) {
+        const k = keyOf(o)
+        const btn = el('button')
+        btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
+        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt') }
+        p.append(btn)
+      }
+      if (sel.size) {
+        p.append(el('div', 'sep'))
+        const c = el('button', null, 'Clear')
+        c.onclick = () => { sel.clear(); close(); go('gantt') }
+        p.append(c)
+      }
+    })
+    bar.append(b)
+  }
+  pick('Labels', knownLabels().map((name) => ({ name })), S.filters.labels, (l) => l.name, (l) => l.name)
+  pick('Owner', knownOwners(), S.filters.owners, (o) => o.name, (o) => o.displayName)
   for (const z of ['day', 'week', 'month']) {
     const b = el('button', 'tb', z); b.setAttribute('aria-pressed', String(S.ganttZoom === z))
     b.onclick = () => { S.ganttZoom = z; go('gantt') }; bar.append(b)
@@ -3281,8 +3412,10 @@ async function viewGit() {
         const res = await api(`/api/git/repos/${r.id}/parse`, { method: 'POST' })
         const adv = res.advanced?.length ? ` · ${res.advanced.join(', ')} → Done` : ''
         const held = res.held?.length ? ` · ${res.held.join(', ')} merged but blocked — left for you` : ''
+        const closed = res.jiraClosed?.length ? ` · closed in Jira: ${res.jiraClosed.join(', ')}` : ''
+        const jerr = res.jiraErrors?.length ? ` · not closed: ${res.jiraErrors.join('; ')}` : ''
         const prs = res.prs ? ` · ${res.prs} PRs` : ''
-        toast(`${r.owner}/${r.name}: ${res.fetched} new commits${prs} · ${res.linked} linked${adv}${held}`, 'ok', 8000)
+        toast(`${r.owner}/${r.name}: ${res.fetched} new commits${prs} · ${res.linked} linked${adv}${held}${closed}${jerr}`, jerr ? 'warn' : 'ok', 8000)
       } catch (e) { toast(e.message, 'err', 7000) }
       viewGit()
     }

@@ -136,14 +136,15 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 #topbar .title{font-weight:600;font-size:14px}
 #topbar .ekey{font:11px var(--mono);color:var(--fg-mute)}
 #topbar .spacer{flex:1}
-.tb{border:1px solid var(--border);border-radius:6px;padding:0 10px;height:26px;font-size:12px;
+.tb{border:1px solid var(--fg-faint);border-radius:6px;padding:0 10px;height:28px;font-size:12.5px;
+  font-weight:600;color:var(--fg);background:var(--bg-raise);
   white-space:nowrap;display:inline-flex;align-items:center;gap:5px;transition:background .1s,border-color .1s}
 .tb:hover{background:var(--bg-sub);border-color:var(--fg-faint)}
 .tb.primary{background:var(--accent);color:var(--accent-fg);border-color:transparent}
 .tb[aria-pressed="true"]{background:var(--sel);border-color:var(--accent)}
 .tb:disabled{opacity:.45;cursor:not-allowed}
-#subbar{flex:none;padding:6px 14px;border-bottom:1px solid var(--border-soft);background:var(--bg-sub);
-  display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--fg-mute)}
+#subbar{flex:none;padding:6px 14px;border-bottom:1px solid var(--border);background:var(--bg-sub);
+  display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:12.5px;color:var(--fg);font-weight:600}
 #view{flex:1;overflow:auto;min-height:0;position:relative}
 
 /* ===== chips ===== */
@@ -159,7 +160,10 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 button.chip.blank{border-color:transparent;background:none;color:var(--fg-faint);opacity:.5}
 /* Commented since the last standup clear — the one thing read in the meeting. */
 .chip.upd{background:var(--s-done-bg);color:var(--s-done-fg);border-color:var(--s-done-br);
-  font-weight:600;opacity:1}
+  font-weight:700;opacity:1}
+.chip.cmt-mark.has{background:var(--warn-bg);color:var(--warn-fg);border-color:var(--warn-br);
+  font-weight:700;font-size:12px;padding:2px 8px;opacity:1}
+.chip.cmt-mark.upd{font-size:12px;padding:2px 8px}
 /* Quiet, labelled — replaces the cryptic tri-state circle the grid had. */
 .chip.committed-tag{margin-left:6px;font-size:9.5px;text-transform:uppercase;letter-spacing:.04em;
   background:var(--s-done-bg);color:var(--s-done-fg);border-color:transparent}
@@ -196,13 +200,19 @@ td.num,th.num{text-align:right;font:11px var(--mono);color:var(--fg-faint);width
   box-shadow:1px 0 0 var(--border-soft)}
 tr.lvl-epic td.num{background:var(--bg-sub)}
 thead th.num{z-index:4}
-td.sum{min-width:240px;max-width:330px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+td.sum{min-width:280px;max-width:460px;white-space:nowrap;display:flex;align-items:center;gap:6px}
+td.sum .tree{flex:1;min-width:0;overflow:hidden}
+button.epic-cmt{flex:none;height:26px;padding:0 10px;border-radius:6px;border:1.5px solid var(--fg);
+  background:var(--bg);color:var(--fg);font-size:12px;font-weight:750}
+button.epic-cmt.has{background:var(--warn-bg);color:var(--warn-fg);border-color:var(--warn-br)}
+button.epic-cmt.upd{background:var(--s-done-bg);color:var(--s-done-fg);border-color:var(--s-done-br)}
 tr.lvl-parent td{font-weight:600}
 tr.epic-ph td{background:transparent}
 tr.lvl-epic{background:var(--bg-sub)}
 tr.lvl-epic td{border-bottom:1px solid var(--border)}
 tr.lvl-feat td{border-bottom-color:var(--border)}
-td.sum .tree{display:inline-flex;align-items:center;gap:5px}
+td.sum .tree{display:flex;align-items:center;gap:5px}
+td.sum .tree > span:last-child{overflow:hidden;text-overflow:ellipsis}
 .lvl1{padding-left:16px}.lvl2{padding-left:34px}
 .tw{width:13px;display:inline-block;text-align:center;color:var(--fg-mute);cursor:pointer}
 .bar-dot{width:8px;height:8px;border-radius:2px;flex:none}
@@ -256,26 +266,35 @@ td.dur{text-align:right;font:11px var(--mono)}
 .col > h3{margin:0;padding:9px 12px;font-size:12px;font-weight:600;display:flex;align-items:center;
   gap:7px;border-bottom:1px solid var(--border-soft);border-radius:9px 9px 0 0;
   position:sticky;top:0;z-index:2}
-.col > h3 .n{margin-left:auto;font:11px var(--mono);color:var(--fg-mute)}
+.col > h3 .n{margin-left:auto;font:700 12px var(--mono);color:inherit}
 .col .items{padding:8px;overflow-y:auto;display:flex;flex-direction:column;gap:7px}
 .grp{font-size:10.5px;color:var(--fg-faint);text-transform:uppercase;letter-spacing:.06em;margin:3px 0 1px}
-.card{background:var(--bg-raise);border:1px solid var(--border);border-radius:8px;padding:8px 10px;
-  cursor:grab;border-top:3px solid var(--border);box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.card{background:var(--bg-raise);border:1.5px solid var(--fg-faint);border-radius:8px;padding:8px 10px;
+  cursor:grab;border-top:3px solid var(--fg);box-shadow:none;color:var(--fg);
+  -webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}
 .card:active{cursor:grabbing}
-.card .pin{opacity:0;font-size:11px;transition:opacity .12s}
-.card:hover .pin{opacity:.6}
-.card .pin.on,.card:hover .pin.on{opacity:1}
+.card .rowmenu{opacity:1;color:var(--fg);font-size:14px}
+.card .pin{opacity:1;font-size:14px}
 .card.pinned{border-color:var(--accent)}
 .card:hover{border-color:var(--accent)}
 .card.blk{border-left:3px solid var(--blocked-br)}
 .card.blk.is-late{border-left-width:3px}
-.card .t{font-size:12.5px;line-height:1.35;margin-bottom:5px;white-space:normal;color:var(--fg)}
-.card .r{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--fg-mute)}
-.card .r .who{font-size:11px}
-.card .pri{font-size:12px;opacity:.75}
-.card .chip,.card .stage{font-size:10px;padding:1px 6px}
-.card .stage{font-weight:500}
-.card.ghost{opacity:.55}
+.card .featline{font-size:12px;font-weight:650;color:var(--fg);display:flex;gap:4px;align-items:center;margin-bottom:3px}
+.card .t{font-size:13.5px;line-height:1.4;margin-bottom:6px;white-space:normal;color:var(--fg)}
+.card .ckey{font:700 12px var(--mono);color:var(--fg)}
+.card .csum{font-weight:650}
+.card .cmt-preview{display:block;width:100%;margin-top:6px;padding:6px 8px;text-align:left;
+  background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-br);border-radius:6px;
+  font-size:12.5px;font-weight:650;line-height:1.35;
+  white-space:normal;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+.card .r{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--fg)}
+.card .r .who{font-size:12px;font-weight:600}
+.card .pri{font-size:14px;opacity:1}
+.card .chip,.card .stage{font-size:11px;padding:2px 7px}
+.card .stage{font-weight:650}
+.card button.chip.cmt-mark{font-size:13px;font-weight:700;padding:2px 8px}
+.card button.chip.blank{opacity:1;color:var(--fg);border-color:var(--border);background:var(--bg)}
+.card.ghost{opacity:1}
 .selbar{position:sticky;bottom:0;background:var(--bg-raise);border-top:1px solid var(--border);
   padding:7px 13px;display:flex;gap:8px;align-items:center;font-size:12px;flex-wrap:wrap}
 

@@ -819,7 +819,19 @@ export function registerData(app: FastifyInstance) {
     return keep
   }
 
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string; commit?: string; epicId?: string } }>(
+  /** One epic or several. Includes each epic row and everything under it. */
+  const epicScope = (raw: string | undefined, descendants: (id: number) => Set<number>) => {
+    const ids = (raw ?? '').split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    if (!ids.length) return null
+    const keep = new Set<number>()
+    for (const id of ids) {
+      keep.add(id)
+      for (const child of descendants(id)) keep.add(child)
+    }
+    return keep
+  }
+
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string; commit?: string; epicId?: string; epicIds?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -841,11 +853,9 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate))
       if (selectedNone) rows = []
       else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
-      const epicId = Number(req.query.epicId ?? 0)
-      if (Number.isInteger(epicId) && epicId > 0) {
-        const keep = descendantIds(epicId)
-        rows = rows.filter((r) => keep.has(r.id))
-      }
+      const epicKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      const epicScoped = epicKeep != null
+      if (epicKeep) rows = rows.filter((r) => epicKeep.has(r.id))
       // FEAT scoping, same sentinel semantics: -1 = explicitly none.
       const fRaw = (req.query.featIds ?? '').split(',').map(Number)
       if (fRaw.includes(-1)) rows = []
@@ -862,7 +872,6 @@ export function registerData(app: FastifyInstance) {
       const wantCommit = parseCommitFilter(req.query.commit)
       if (wantCommit.length) rows = rows.filter((r) => wantCommit.includes(commitBucket(r.committed)))
 
-      const epicScoped = Number.isInteger(epicId) && epicId > 0
       const visible = rows.filter((r) => {
         // An epic board shows that epic's work. The global board stays committed-only.
         if (!pinnedOnly && !wantCommit.length && !epicScoped && r.committed !== 1) return false
@@ -932,7 +941,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Gantt (§8.5). scope=sheet|global; FEAT-activity rollup for global. */
-  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; epicId?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; epicId?: string; epicIds?: string } }>(
     '/api/gantt',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -948,12 +957,8 @@ export function registerData(app: FastifyInstance) {
         scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
       ).map(hydrate))
 
-      const ganttEpic = Number(req.query.epicId ?? 0)
-      if (Number.isInteger(ganttEpic) && ganttEpic > 0) {
-        const keep = descendantIds(ganttEpic)
-        keep.add(ganttEpic)
-        rows = rows.filter((r) => keep.has(r.id))
-      }
+      const ganttKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      if (ganttKeep) rows = rows.filter((r) => ganttKeep.has(r.id))
 
       // FEAT ancestor of any row — needed to lift dependencies when rolling up
       const parentOf = new Map(rows.map((r) => [r.id, r.parentId]))

@@ -11,7 +11,7 @@ import { isDemo } from './demo.ts'
 import { jiraReady, pendingPushIds, pullIssues, pushFields } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
 import { jira, errDetail, request } from '../jira/client.ts'
-import { epicCreateForm, searchEpics } from '../jira/epicform.ts'
+import { epicCreateForm, nextReleases, searchEpics } from '../jira/epicform.ts'
 import { pullEpicTree } from '../jira/epictree.ts'
 import { requiredFieldsFor } from '../jira/compile.ts'
 import { MAPPING } from '../../../config/jira.mapping.ts'
@@ -703,10 +703,12 @@ export function registerMutate(app: FastifyInstance) {
       .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
   }
 
+  const storyCap = (scope: string) => scope.startsWith('relboard:') ? 24 : MAX_STORY
+
   app.get<{ Querystring: { scope?: string } }>('/api/story', async (req) => {
     const scope = storyScope(req.query.scope)
     return {
-      max: MAX_STORY,
+      max: storyCap(scope),
       scope,
       items: all('SELECT id, text, position FROM exec_story WHERE scope=? ORDER BY position, id', scope),
     }
@@ -716,14 +718,15 @@ export function registerMutate(app: FastifyInstance) {
     const text = (req.body?.text ?? '').trim()
     if (!text) return reply.code(400).send({ error: { code: 'empty', message: 'Write the line first' } })
     const scope = storyScope(req.body?.scope)
+    const cap = storyCap(scope)
     const n = get<{ n: number }>('SELECT COUNT(*) n FROM exec_story WHERE scope=?', scope)?.n ?? 0
-    if (n >= MAX_STORY) {
+    if (n >= cap) {
       return reply.code(409).send({
-        error: { code: 'full', message: `The story holds ${MAX_STORY} lines. An executive summary that grows stops being one.` },
+        error: { code: 'full', message: `The story holds ${cap} lines. An executive summary that grows stops being one.` },
       })
     }
     run('INSERT INTO exec_story (text, position, scope, created_at) VALUES (?,?,?,?)', text.slice(0, 300), n, scope, now())
-    return { ok: true, slot: n + 1, of: MAX_STORY, scope }
+    return { ok: true, slot: n + 1, of: cap, scope }
   })
 
   app.patch<{ Params: { id: string }; Body: { text: string } }>('/api/story/:id', async (req, reply) => {
@@ -743,6 +746,7 @@ export function registerMutate(app: FastifyInstance) {
     const id = Number(req.params.id)
     const row = get<{ scope: string }>('SELECT scope FROM exec_story WHERE id=?', id)
     run('DELETE FROM exec_story WHERE id=?', id)
+    if (row?.scope.startsWith('relboard:')) run('DELETE FROM exec_story WHERE scope=?', `relitem:${id}`)
     if (row) restackStory(row.scope)
     return { ok: true }
   })
@@ -812,6 +816,19 @@ export function registerMutate(app: FastifyInstance) {
         .filter((u) => u.name && u.active !== false)
         .map((u) => ({ name: u.name as string, displayName: u.displayName || u.name as string }))
       return { users }
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.get<{ Querystring: { project?: string } }>('/api/jira/releases', async (req, reply) => {
+    if (!status().configured) return { releases: [] }
+    const project = (req.query.project ?? '').trim() || get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key
+    if (!project) return { releases: [] }
+    try {
+      return { releases: await nextReleases(project, 4) }
     } catch (e) {
       return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
     }

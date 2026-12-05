@@ -225,6 +225,10 @@ td.sum .tree > span:last-child{overflow:hidden;text-overflow:ellipsis}
 tr.lvl-bug td{background:#fff8f8}
 .key{font:11px var(--mono);color:var(--fg-mute)}
 .key.none{color:var(--fg-faint);border-bottom:1px dashed var(--border)}
+a.key,a.ckey,a.ekey,a.ext{color:var(--accent);text-decoration:none;cursor:pointer}
+a.ckey{font:700 12px var(--mono)}
+a.key:hover,a.ckey:hover,a.ekey:hover,a.ext:hover,a.chip:hover{text-decoration:underline}
+.hc-body a,.cmt-preview a,.modal .ext{word-break:break-all}
 td.mono{font:11px var(--mono);letter-spacing:-0.1px}
 /* Key, dates and the narrow numeric columns get just enough room.
    (Order: # Summary Key Stage Pred Dur Start End Slack …) */
@@ -282,8 +286,9 @@ td.dur{text-align:right;font:11px var(--mono)}
 .card .featline{font-size:12px;font-weight:650;color:var(--fg);display:flex;gap:4px;align-items:center;margin-bottom:3px}
 .card .t{font-size:13.5px;line-height:1.4;margin-bottom:6px;white-space:normal;color:var(--fg)}
 .card .ckey{font:700 12px var(--mono);color:var(--fg)}
+.card a.ckey,.card a.key{color:var(--accent)}
 .card .csum{font-weight:650}
-.card .cmt-preview{display:block;width:100%;margin-top:6px;padding:6px 8px;text-align:left;
+.card .cmt-preview{cursor:pointer;display:block;width:100%;margin-top:6px;padding:6px 8px;text-align:left;
   background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-br);border-radius:6px;
   font-size:12.5px;font-weight:650;line-height:1.35;
   white-space:normal;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
@@ -321,6 +326,14 @@ td.dur{text-align:right;font:11px var(--mono)}
 .ti-line .rowmenu{opacity:0}
 .ti-line:hover .rowmenu{opacity:1}
 .ti-line input{flex:1;font-size:12.5px}
+.relcard{position:relative;text-align:left;min-width:148px;max-width:240px;padding:8px 10px 8px}
+.relcard .relname{display:block;width:100%;text-align:left;font-size:13px;font-weight:700;padding:0 16px 2px 0;white-space:normal}
+.relx{position:absolute;top:4px;right:4px;width:18px;height:18px;line-height:16px;color:var(--fg-mute);font-size:12px}
+.relx:hover{color:var(--blocked-br)}
+.relcard .ti-line{margin-top:2px}
+.relcard .ti-text{font-size:12px}
+button.reladd{cursor:pointer}
+button.reladd:hover{border-color:var(--accent)}
 
 /* ===== gantt ===== */
 #gantt{display:flex;height:100%;min-height:0}

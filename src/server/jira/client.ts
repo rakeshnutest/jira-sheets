@@ -218,7 +218,7 @@ export const jira = {
   components: (projectKey: string) =>
     request<Array<{ id: string; name: string; description?: string }>>(`/project/${encodeURIComponent(projectKey)}/components`),
   versions: (projectKey: string) =>
-    request<Array<{ name: string; released?: boolean; archived?: boolean }>>(`/project/${encodeURIComponent(projectKey)}/versions`),
+    request<Array<{ id?: string; name: string; released?: boolean; archived?: boolean; releaseDate?: string }>>(`/project/${encodeURIComponent(projectKey)}/versions`),
   createMetaTypes: (projectKey: string) =>
     request<{ values?: Array<{ id: string; name: string }> }>(`/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes`),
   createMetaFields: (projectKey: string, typeId: string) =>

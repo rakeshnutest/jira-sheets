@@ -443,6 +443,7 @@ export function registerData(app: FastifyInstance) {
     })
     return {
       demo: isDemo(),
+      jiraBaseUrl: status().baseUrl,
       workbook: { id: wb.id, name: wb.name, projectKey: wb.jira_project_key, pipeline: JSON.parse(wb.pipeline) },
       sheets,
       stages: STAGES,

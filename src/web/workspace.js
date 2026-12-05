@@ -82,13 +82,14 @@ function restoreFilters() {
 }
 
 const S = {
-  boot: null, view: 'sheet', sheetId: null, focusEpicId: null, boardEpicId: null, treeLoaded: new Set(), sheetRows: {}, rows: [], collapsed: new Set(),
+  boot: null, view: 'sheet', sheetId: null, focusEpicId: null, boardEpicId: null, treeLoaded: new Set(), sheetRows: {}, rows: [], collapsed: new Set(), paintSeq: 0,
   ganttColor: 'feat', ganttZoom: 'week',   // colour follows scope: per FEAT in one epic, per EPIC in the rollup
   showDeps: true, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
   epicSel: new Set(), featSel: new Set(), epicRowSel: new Set(), epicRowAll: false, admPanel: 'jira', admin: false, sheetFilter: '',
   storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
   dashCollapsed: localStorage.getItem('dashCollapsed') === '1',
+  epicDashCollapsed: localStorage.getItem('epicDashCollapsed') === '1',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
@@ -164,6 +165,53 @@ function barColorFor(b) {
 }
 const rowName = (r) => `${r.issueKey ?? '#' + (r.serial ?? r.id)} ${r.summary}`
 
+function jiraHref(key) {
+  const base = (S.boot?.jiraBaseUrl || '').replace(/\/+$/, '')
+  if (!base || !/^[A-Z][A-Z0-9]+-\d+$/.test(key || '')) return null
+  return `${base}/browse/${encodeURIComponent(key)}`
+}
+/** A Jira key that opens the issue. Falls back to plain text when Jira is not connected. */
+function keyLink(key, cls) {
+  const href = jiraHref(key)
+  const n = el(href ? 'a' : 'span', cls || 'key', key)
+  if (href) {
+    n.href = href
+    n.target = '_blank'
+    n.rel = 'noreferrer'
+    n.title = `Open ${key} in Jira`
+    n.draggable = false
+    n.onclick = (e) => e.stopPropagation()
+  }
+  return n
+}
+function extLink(href, label) {
+  const a = el('a', 'ext', label)
+  a.href = href
+  a.target = '_blank'
+  a.rel = 'noreferrer'
+  a.draggable = false
+  a.onclick = (e) => e.stopPropagation()
+  return a
+}
+/** Issue keys and http(s) URLs — including Jira wiki [label|url] — become links. */
+function linkifyInto(node, text) {
+  node.replaceChildren()
+  if (!text) return
+  const re = /\[([^\[\]|\n]+)\|((?:https?:\/\/)[^\]\s]+)\]|(https?:\/\/[^\s<>"'|]+)|(\b[A-Z][A-Z0-9]{1,10}-\d+\b)/g
+  let last = 0
+  for (const m of text.matchAll(re)) {
+    if (m.index > last) node.append(document.createTextNode(text.slice(last, m.index)))
+    if (m[2]) node.append(extLink(m[2], m[1]))
+    else if (m[3]) {
+      const href = m[3].replace(/[),.;:]+$/, '')
+      node.append(extLink(href, href))
+      if (href.length < m[3].length) node.append(document.createTextNode(m[3].slice(href.length)))
+    } else if (m[4]) node.append(keyLink(m[4], 'key'))
+    last = m.index + m[0].length
+  }
+  if (last < text.length) node.append(document.createTextNode(text.slice(last)))
+}
+
 /* ---------- hover card ---------- */
 let hoverTimer = null
 
@@ -184,7 +232,7 @@ function showHover(anchor, r) {
 
   const h = el('div', 'hovercard'); h.id = 'hovercard'
   const hd = el('div', 'hc-head')
-  hd.append(el('span', 'key', r.issueKey ?? `#${r.serial ?? ''}`))
+  hd.append(r.issueKey ? keyLink(r.issueKey, 'key') : el('span', 'key', `#${r.serial ?? ''}`))
   hd.append(el('span', null, r.summary))
   h.append(hd)
 
@@ -200,7 +248,7 @@ function showHover(anchor, r) {
   const d = el('div', 'hc-body' + (hasDesc ? '' : ' hc-empty'))
   if (hasDesc) {
     const text = r.description.trim()
-    d.textContent = text.length > 600 ? text.slice(0, 600) + '…' : text
+    linkifyInto(d, text.length > 600 ? text.slice(0, 600) + '…' : text)
   } else {
     d.textContent = 'No description yet — add one from the row menu.'
   }
@@ -220,7 +268,7 @@ function showHover(anchor, r) {
     if (r.lastComment.at) meta.append(el('span', null, new Date(r.lastComment.at).toLocaleString()))
     if (r.lastComment.pending) meta.append(el('span', 'chip', 'not posted to Jira'))
     h.append(meta)
-    const b = el('div', 'hc-body'); b.textContent = r.lastComment.body
+    const b = el('div', 'hc-body'); linkifyInto(b, r.lastComment.body)
     h.append(b)
   }
   if (!hasComment) {
@@ -390,7 +438,6 @@ async function boot() {
   $('#wbname').textContent = S.boot.workbook.name
   $('#wbkey').textContent = S.boot.workbook.projectKey
   S.sheetId = S.boot.sheets[0]?.id ?? null
-  await loadComponentEpics()
   restoreFilters()
   // An epic selection referencing deleted sheets would silently blank the
   // boards — drop stale ids instead.
@@ -398,6 +445,16 @@ async function boot() {
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
   await go('kanban')
+  loadComponentEpics().then(() => renderRail()).catch(() => {})
+  if (!S.liveTimer) {
+    S.liveTimer = setInterval(() => {
+      if ($('#modal') || $('#pop') || $('#scrim')) return
+      const a = document.activeElement
+      if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return
+      if (S.view === 'admin') return
+      go(S.view)
+    }, 15000)
+  }
 }
 
 function applyRailCollapse() {
@@ -497,7 +554,11 @@ function componentTree(s, q) {
       const del = el('button', 'x', '×')
       del.title = 'Delete epic'
       del.onclick = (e) => { e.stopPropagation(); deleteEpic(r) }
-      block.append(b, acts, del)
+      if (r.issueKey) {
+        const lk = keyLink(r.issueKey, 'key')
+        lk.style.flex = 'none'
+        block.append(b, lk, acts, del)
+      } else block.append(b, acts, del)
       wrap.append(block)
     }
   }
@@ -556,7 +617,7 @@ function renderRail() {
     nm.append(el('span', 't', s.name))
     if (s.dirty) nm.append(el('span', 'badge', `⇧${s.dirty}`))
     const meta = el('div', 'meta')
-    meta.append(el('span', 'key', s.component_id ? 'component' : (s.epic_issue_key ?? '—')))
+    meta.append(s.component_id ? el('span', 'key', 'component') : (s.epic_issue_key ? keyLink(s.epic_issue_key, 'key') : el('span', 'key', '—')))
     if (!s.component_id) meta.append(stageChip(s.stage, false, false))
     meta.append(el('span', null, `${s.done}/${s.total}`))
     if (s.overdue) {
@@ -659,14 +720,20 @@ function sheetMenu(anchor, s) {
 }
 
 async function go(view) {
+  const seq = ++S.paintSeq
+  const same = view === S.view && $('#view').children.length > 0
+  const scroller = $('#view')
+  const top = scroller.scrollTop
+  const left = scroller.scrollLeft
   hideHover()
   saveFilters()
-  $('#view').classList.remove('boardhost', 'gantthost')
+  if (!same) {
+    scroller.classList.remove('boardhost', 'gantthost')
+    $('#epic').hidden = true; $('#subbar').hidden = true
+    $('#subbar').style.background = ''; $('#subbar').style.color = ''
+  }
   S.view = view
   renderRail()
-  $('#epic').hidden = true; $('#subbar').hidden = true
-  $('#subbar').style.background = ''; $('#subbar').style.color = ''
-  $('#view').innerHTML = '<div class="empty">Loading…</div>'
   try {
     if (view === 'sheet') await viewSheet()
     else if (view === 'commit') await viewCommit()
@@ -675,9 +742,10 @@ async function go(view) {
     else if (view === 'gantt') await viewGantt()
     else if (view === 'git') await viewGit()
     else if (view === 'admin') await viewAdmin()
+    if (seq !== S.paintSeq) return
+    if (same) { scroller.scrollTop = top; scroller.scrollLeft = left }
   } catch (e) {
-    // Surface the stack: a bare message in the view tells neither the user nor
-    // us which call failed.
+    if (seq !== S.paintSeq) return
     console.error(`view "${view}" failed`, e)
     $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`
   }
@@ -705,7 +773,10 @@ function topbar(items) {
 }
 
 /* ======================= SHEET ======================= */
+function fresh(seq) { return seq === S.paintSeq }
+
 async function viewSheet() {
+  const seq = S.paintSeq
   if (!S.sheetId) { $('#view').innerHTML = '<div class="empty">No components yet — use + in the rail to accept one from Jira.</div>'; return }
   const sheet = S.boot.sheets.find((s) => s.id === S.sheetId)
   if (!sheet) { S.sheetId = S.boot.sheets[0]?.id ?? null; return viewSheet() }
@@ -720,20 +791,8 @@ async function viewSheet() {
       epicFocus = rows.find((r) => r.level === 'epic') ?? null
       S.focusEpicId = epicFocus?.id ?? null
     }
-    if (epicFocus?.issueKey && !S.treeLoaded.has(epicFocus.id)) {
-      try {
-        const pulled = await api(`/api/rows/${epicFocus.id}/pull-tree`, { method: 'POST' })
-        S.treeLoaded.add(epicFocus.id)
-        if (pulled.created || pulled.updated) {
-          rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
-          S.rows = rows
-          S.sheetRows[S.sheetId] = rows
-          epicFocus = rows.find((r) => r.id === epicFocus.id) ?? epicFocus
-          toast(`Pulled ${pulled.feats} FEATs, ${pulled.tasks} tasks, ${pulled.bugs ?? 0} bugs, ${pulled.subtasks} subtasks from Jira`)
-        }
-      } catch (e) { toast(e.message, 'err') }
-    }
   }
+  const pullEpicId = epicFocus?.issueKey && !S.treeLoaded.has(epicFocus.id) ? epicFocus.id : null
   const epicRow = isComponent ? epicFocus : rows.find((r) => r.level === 'epic')
   const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
   const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
@@ -752,7 +811,9 @@ async function viewSheet() {
   }
   topbar([
     epicFocus ? epicFocus.summary : sheet.name,
-    { el: el('span', 'ekey', epicFocus ? (epicFocus.issueKey ?? 'not in Jira') : (isComponent ? 'Jira component' : (sheet.epic_issue_key ?? 'not in Jira'))) },
+    { el: epicFocus
+      ? (epicFocus.issueKey ? keyLink(epicFocus.issueKey, 'ekey') : el('span', 'ekey', 'not in Jira'))
+      : (isComponent ? el('span', 'ekey', 'Jira component') : (sheet.epic_issue_key ? keyLink(sheet.epic_issue_key, 'ekey') : el('span', 'ekey', 'not in Jira'))) },
     ...epicPeople,
     'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
@@ -765,7 +826,9 @@ async function viewSheet() {
   if (isComponent) ep.hidden = true
   else { ep.hidden = false }
   const l1 = el('div', 'l1')
-  l1.append(el('span', 'key', isComponent ? (sheet.component_name || 'component') : (sheet.epic_issue_key ?? '—')))
+  l1.append(isComponent
+    ? el('span', 'key', sheet.component_name || 'component')
+    : (sheet.epic_issue_key ? keyLink(sheet.epic_issue_key, 'key') : el('span', 'key', '—')))
   const h = el('h2', null, sheet.name)
   h.title = 'Double-click to rename'; h.style.cursor = 'text'
   h.ondblclick = () => sheetMenu(h, sheet)
@@ -870,6 +933,28 @@ async function viewSheet() {
     }
     return true
   }
+  const epicWork = gridRows.slice()
+  if (epicRow && S.featSel.size) {
+    const mine = new Set(rows.filter((r) => r.level === 'feat' && (r.parentId === epicRow.id || epicUnder(r, epicRow.id, rows))).map((r) => r.id))
+    const kept = [...S.featSel].filter((id) => id === -1 || mine.has(id))
+    if (kept.length !== S.featSel.size) S.featSel = new Set(kept)
+  }
+  if (S.featSel.size) {
+    const byId = new Map(rows.map((r) => [r.id, r]))
+    const featOf = (r) => {
+      let cur = r
+      while (cur) {
+        if (cur.level === 'feat') return cur.id
+        cur = byId.get(cur.parentId)
+      }
+      return null
+    }
+    gridRows = gridRows.filter((r) => {
+      const feat = featOf(r)
+      if (S.featSel.has(-1)) return feat == null
+      return feat != null && S.featSel.has(feat)
+    })
+  }
   const filtering = S.filters.owners.size || S.filters.labels.size || S.filters.commit.size
   if (filtering) {
     const keep = new Set()
@@ -881,11 +966,63 @@ async function viewSheet() {
     }
     gridRows = gridRows.filter((r) => keep.has(r.id))
   }
-  sheetFilterBar(gridRows.length, isComponent ? rows.filter((r) => epicFocus && epicUnder(r, epicFocus.id, rows)).length : rows.length, rows)
+  sheetFilterBar(gridRows.length, isComponent ? rows.filter((r) => epicFocus && epicUnder(r, epicFocus.id, rows)).length : rows.length, rows, epicRow?.id ?? null)
   for (const r of gridRows) if (visible(r)) tb.append(rowTr(r, rows, custom))
   t.append(tb)
 
-  const wrap = el('div'); wrap.append(t)
+  const wrap = el('div')
+  const nFeat = epicWork.filter((r) => r.level === 'feat').length
+  const nTask = epicWork.filter((r) => r.level === 'task').length
+  const nBug = epicWork.filter((r) => r.level === 'bug').length
+  const doneLike = ['done', 'testing_done', 'automation_done']
+  const donePct = epicWork.length ? Math.round((epicWork.filter((r) => doneLike.includes(r.stage)).length / epicWork.length) * 100) : 0
+  const nBlocked = epicWork.filter((r) => r.blocked).length
+  const dash = el('div', 'dashwrap' + (S.epicDashCollapsed ? ' collapsed' : ''))
+  const dhead = el('div', 'dash-head')
+  const tw = el('button', 'ti-twist', S.epicDashCollapsed ? '▸' : '▾')
+  tw.title = S.epicDashCollapsed ? 'Expand the dashboard' : 'Collapse the dashboard'
+  dhead.append(tw, el('span', 'ti-title', 'Dashboard'))
+  if (S.epicDashCollapsed) {
+    const bits = [`${nFeat} FEATs`, `${nTask} tasks`, `${donePct}% done`]
+    if (nBlocked) bits.push(`${nBlocked} blocked`)
+    dhead.append(el('span', 'ti-peek', bits.join(' · ')))
+  }
+  const toggleDash = () => {
+    S.epicDashCollapsed = !S.epicDashCollapsed
+    localStorage.setItem('epicDashCollapsed', S.epicDashCollapsed ? '1' : '0')
+    go(S.view)
+  }
+  tw.onclick = toggleDash
+  dhead.onclick = (e) => { if (e.target === dhead || e.target.classList.contains('ti-title') || e.target.classList.contains('ti-peek')) toggleDash() }
+  dash.append(dhead)
+  if (!S.epicDashCollapsed) {
+    const dstrip = el('div', 'dashstrip')
+    const etile = (n, label, color, cls = '') => {
+      const tile = el('div', 'dtile' + (cls ? ' ' + cls : ''))
+      if (color) tile.style.borderTopColor = color
+      tile.append(el('div', 'dnum', String(n)), el('div', 'dlbl', label))
+      return tile
+    }
+    dstrip.append(
+      etile(nFeat, 'FEATs', 'var(--accent)'),
+      etile(nTask, 'Tasks', 'var(--s-in_progress-br)'),
+      etile(nBug, 'Bugs', 'var(--blocked-br)'),
+      etile(epicWork.length, 'Total', null, 'dt-total'),
+    )
+    for (const st of STAGES) {
+      dstrip.append(etile(
+        epicWork.filter((r) => (r.stage ?? 'to_start') === st).length,
+        STAGE_LABEL[st],
+        `var(--s-${st}-br)`,
+        'dt-stage',
+      ))
+    }
+    dstrip.append(etile(donePct + '%', 'Done', null, 'dt-total'))
+    dstrip.append(etile(nBlocked, 'Blocked', null, 'dt-bad'))
+    dash.append(dstrip)
+  }
+  if (!isComponent || epicFocus) wrap.append(dash)
+  wrap.append(t)
   if (epicRow && (!isComponent || epicFocus)) {
     const addBar = el('div', 'inline'); addBar.style.padding = '6px 10px'
     const b = el('button', 'addrow', '+ Add FEAT')
@@ -896,8 +1033,15 @@ async function viewSheet() {
   if (isComponent && !epicFocus) {
     wrap.append(el('div', 'empty', 'No epics yet. Use + next to the component in the left pane.'))
   }
+  if (!fresh(seq)) return
   $('#view').innerHTML = ''; $('#view').append(wrap)
   renderRail()
+  if (!pullEpicId) return
+  S.treeLoaded.add(pullEpicId)
+  api(`/api/rows/${pullEpicId}/pull-tree`, { method: 'POST' }).then((pulled) => {
+    if (pulled.created) toast(`Pulled ${pulled.created} new issues from Jira`)
+    if ((pulled.created || pulled.updated) && S.view === 'sheet' && S.focusEpicId === pullEpicId && !$('#modal') && !$('#pop')) go('sheet')
+  }).catch((e) => { S.treeLoaded.delete(pullEpicId); toast(e.message, 'err') })
 }
 
 function rowHidden(id, rows) {
@@ -970,7 +1114,8 @@ function rowTr(r, rows, custom = []) {
   tr.append(sum)
   attachHover(sum, r)
 
-  const k = el('td'); k.append(el('span', 'key' + (r.issueKey ? '' : ' none'), r.issueKey ?? 'push to create'))
+  const k = el('td')
+  k.append(r.issueKey ? keyLink(r.issueKey, 'key') : el('span', 'key none', 'push to create'))
   if (r.committed === 1 && r.level !== 'epic') {
     const cp = el('span', 'chip committed-tag', 'committed')
     cp.title = 'On the Kanban. Change this on the Commit board or the row menu.'
@@ -1225,7 +1370,7 @@ function knownOwners() {
     .sort((a, b) => a.displayName.localeCompare(b.displayName))
 }
 
-function sheetFilterBar(shown, total, rows) {
+function sheetFilterBar(shown, total, rows, epicId) {
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
   const owners = knownOwners()
   const labels = [...new Set(rows.flatMap((r) => r.labels ?? []))].sort()
@@ -1264,6 +1409,8 @@ function sheetFilterBar(shown, total, rows) {
     })
     bar.append(b)
   }
+  const feats = rows.filter((r) => r.level === 'feat' && (!epicId || r.parentId === epicId || epicUnder(r, epicId, rows)))
+  if (feats.length) bar.append(featFilterNode(feats, 'sheet'))
   mk('owners', 'Owner', owners, (p) => p.name, (p) => p.displayName)
   mk('labels', 'Labels', labels.map((name) => ({ name })), (l) => l.name, (l) => l.name)
   const commit = S.filters.commit
@@ -1299,9 +1446,9 @@ function sheetFilterBar(shown, total, rows) {
   })
   bar.append(cb)
   bar.append(el('span', null, `${shown} of ${total} FEATs and tasks`))
-  if (S.filters.owners.size || S.filters.labels.size || commit.size) {
+  if (S.filters.owners.size || S.filters.labels.size || commit.size || S.featSel.size) {
     const c = el('button', 'tb', 'clear')
-    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); go('sheet') }
+    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); S.featSel.clear(); go('sheet') }
     bar.append(c)
   }
 }
@@ -1673,7 +1820,10 @@ function rowMenu(anchor, r, rows) {
       b.onclick = () => { close(); fn?.() }
       p.append(b)
     }
-    p.append(el('div', 'hd', `${r.level.toUpperCase()} · ${r.issueKey ?? 'unlinked'}`))
+    const hd = el('div', 'hd')
+    hd.append(document.createTextNode(`${r.level.toUpperCase()} · `))
+    hd.append(r.issueKey ? keyLink(r.issueKey, 'key') : document.createTextNode('unlinked'))
+    p.append(hd)
     add('Update summary', () => editSummary(r), { dot: r.dirtyFields?.includes('summary') })
     add('Update description', () => editDescription(r))
     add('Update ETA / duration', () => scheduleModal(r))
@@ -2156,7 +2306,7 @@ function commentsModal(r) {
       m.innerHTML = ''
       const { comments } = await api(`/api/rows/${r.id}/comments`)
       m.append(el('h3', null, `Comments (${comments.length})`))
-      m.append(el('div', 'step', rowName(r)))
+      const step = el('div', 'step'); linkifyInto(step, rowName(r)); m.append(step)
       if (!comments.length) m.append(el('div', 'note warn', 'No comments yet.'))
       for (const c of comments) {
         const box = el('div'); box.style.cssText = 'border:1px solid var(--border-soft);border-radius:7px;padding:8px 10px;margin:7px 0'
@@ -2168,7 +2318,7 @@ function commentsModal(r) {
         del.onclick = async () => { await api(`/api/comments/${c.id}`, { method: 'DELETE' }); render(); refresh() }
         hd.append(del)
         const body = el('div'); body.style.cssText = 'white-space:pre-wrap;font-size:12.5px;margin-top:4px'
-        body.textContent = c.body
+        linkifyInto(body, c.body)
         box.append(hd, body); m.append(box)
       }
       m.append(el('label', null, 'Add a comment (Jira wiki markup)'))
@@ -2228,7 +2378,10 @@ function standupModal(sheet, rows, scopeLabel) {
     tbl.innerHTML = '<thead><tr><th>Row</th><th>Status</th><th>Last comment</th></tr></thead><tbody></tbody>'
     for (const r of reportable) {
       const tr = el('tr')
-      tr.append(el('td', null, `${r.issueKey ?? '—'} ${r.summary}`.slice(0, 44)))
+      const who = el('td')
+      if (r.issueKey) { who.append(keyLink(r.issueKey, 'key'), document.createTextNode(' ' + r.summary.slice(0, 28))) }
+      else who.textContent = (r.summary || '—').slice(0, 44)
+      tr.append(who)
       const st = el('td')
       st.append(r.commentedSinceClear
         ? el('span', 'chip upd', '✓ updated')
@@ -2474,7 +2627,7 @@ function epicFilterButton() {
         const b = el('button')
         b.append(el('span', null, checked ? '☑' : '☐'))
         b.append(el('span', null, sh.name))
-        b.append(el('span', 'key', sh.epic_issue_key ?? ''))
+        if (sh.epic_issue_key) b.append(keyLink(sh.epic_issue_key, 'key'))
         b.onclick = () => {
           if (S.epicSel.has(-1)) {
             // after "Uncheck all", the first check starts a fresh selection
@@ -2524,10 +2677,12 @@ function featFilterNode(feats, dest = 'gantt') {
       const checked = !sel.has(-1) && (sel.size === 0 || sel.has(f.id))
       const btn = el('button')
       btn.append(el('span', null, checked ? '☑' : '☐'))
-      const dot = el('span', 'bar-dot'); dot.style.background = f.bar_color ? `var(--${f.bar_color})` : 'var(--border)'
+      const dot = el('span', 'bar-dot'); dot.style.background = (f.bar_color || f.barColor) ? `var(--${f.bar_color || f.barColor})` : 'var(--border)'
       btn.append(dot)
       btn.append(el('span', null, f.summary.slice(0, 30)))
-      btn.append(el('span', 'key', S.boot.sheets.find((x) => x.id === f.sheet_id)?.short_code ?? ''))
+      const featKey = f.issueKey || f.issue_key
+      if (featKey) btn.append(keyLink(featKey, 'key'))
+      else btn.append(el('span', 'key', S.boot.sheets.find((x) => x.id === (f.sheet_id ?? f.sheetId))?.short_code ?? ''))
       btn.onclick = () => {
         if (sel.has(-1)) { S.featSel = new Set([f.id]) }
         else if (sel.size === 0) { S.featSel = new Set(feats.map((x) => x.id)); S.featSel.delete(f.id) }
@@ -2602,7 +2757,7 @@ function epicRowFilterNode(dest) {
       const on = chosen.has(epic.id)
       const btn = el('button')
       btn.append(el('span', null, on ? '☑' : '☐'), el('span', null, epic.summary))
-      if (epic.issueKey) btn.append(el('span', 'key', epic.issueKey))
+      if (epic.issueKey) btn.append(keyLink(epic.issueKey, 'key'))
       btn.onclick = () => {
         const next = new Set(chosen)
         if (all) {
@@ -2658,6 +2813,7 @@ const epicSelLabel = () => S.boardEpicId
 
 /* ======================= COMMIT BOARD ======================= */
 async function viewCommit() {
+  const seq = S.paintSeq
   const qs = new URLSearchParams()
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
@@ -2673,6 +2829,7 @@ async function viewCommit() {
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
   filterBar(d.shown, d.total, ['commit', 'labels', 'owners', 'kpis'])
 
+  if (!fresh(seq)) return
   $('#view').classList.add('boardhost')
   const host = el('div', 'cols')
   for (const c of d.columns) {
@@ -2729,13 +2886,15 @@ function cardFor(r) {
     bc.className = 'featline'
     const d = el('span', 'bar-dot')
     d.style.background = r.feat.color ? `var(--${r.feat.color})` : 'var(--border)'
-    bc.append(d, el('span', null, r.feat.name))
+    bc.append(d)
+    if (r.feat.key) bc.append(keyLink(r.feat.key, 'key'))
+    bc.append(el('span', null, r.feat.name))
     bc.title = `FEAT ${r.feat.key ?? ''} ${r.feat.name}`
     c.append(bc)
   }
   if (KIND_LABEL[r.level] && r.level !== 'epic') t.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   if (r.spawnTemplate) t.append(el('span', null, '⤷ '))
-  t.append(el('span', 'ckey', r.issueKey ?? '—'), document.createTextNode(' '), el('span', 'csum', r.summary))
+  t.append(r.issueKey ? keyLink(r.issueKey, 'ckey') : el('span', 'ckey', '—'), document.createTextNode(' '), el('span', 'csum', r.summary))
   c.append(t)
   const row = el('div', 'r')
   if (r.overdue) {
@@ -2776,9 +2935,10 @@ function cardFor(r) {
   }
   c.append(row)
   if (r.lastComment?.body) {
-    const note = el('button', 'cmt-preview', r.lastComment.body.replace(/\s+/g, ' ').trim())
+    const note = el('div', 'cmt-preview')
+    linkifyInto(note, r.lastComment.body.replace(/\s+/g, ' ').trim())
     note.title = `${r.lastComment.author ?? ''} — click to open comments`
-    note.onclick = (e) => { e.stopPropagation(); commentsModal(r) }
+    note.onclick = (e) => { if (e.target.closest('a')) return; e.stopPropagation(); commentsModal(r) }
     c.append(note)
   }
   attachHover(c, r)
@@ -2828,9 +2988,11 @@ function filterBar(shown, total, which) {
 
 /* ======================= KANBAN ======================= */
 async function viewKanban(opts = {}) {
+  const seq = S.paintSeq
   const pinnedBoard = !!opts.pinned
   if (pinnedBoard) await ensureEpicBoard()
   else if (!await ensureEpicBoard()) {
+    if (!fresh(seq)) return
     topbar(['⊞ Kanban', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Kanban shows that epic only.'))
@@ -2879,8 +3041,10 @@ async function viewKanban(opts = {}) {
     bar.append(n)
   }
 
+  if (!fresh(seq)) return
   $('#view').classList.add('boardhost')
-  const strip = pinnedBoard ? null : await execStoryStrip()
+  const strip = pinnedBoard ? null : await businessStrip()
+  if (!fresh(seq)) return
   const host = el('div', 'cols')
   for (const c of d.columns) {
     const col = el('div', 'col')
@@ -2989,22 +3153,28 @@ function storyScopeLabel() {
   return bits.join(' · ')
 }
 
-async function execStoryStrip() {
-  const scope = storyScope()
-  const d = await api('/api/story?scope=' + encodeURIComponent(scope)).catch(() => null)
-  if (!d) return null
-  const wrap = el('div', 'topitems' + (S.storyCollapsed ? ' collapsed' : ''))
-  const head = el('div', 'ti-head')
+function releaseBoardScope() {
+  const ids = epicChoice().slice().sort((a, b) => a - b)
+  return 'relboard:' + (ids.length ? ids.join(',') : 'all')
+}
+
+/** Release cards you name yourself. Same tile row as the Kanban dashboard, on Kanban and Gantt. */
+async function businessStrip() {
+  const board = releaseBoardScope()
+  const d = await api('/api/story?scope=' + encodeURIComponent(board)).catch(() => null)
+  const cards = d?.items ?? []
+  const packs = await Promise.all(cards.map(async (card) => {
+    const lines = await api('/api/story?scope=' + encodeURIComponent('relitem:' + card.id)).catch(() => null)
+    return { card, items: lines?.items ?? [], max: lines?.max ?? 4 }
+  }))
+  const wrap = el('div', 'dashwrap' + (S.storyCollapsed ? ' collapsed' : ''))
+  const head = el('div', 'dash-head')
   const tw = el('button', 'ti-twist', S.storyCollapsed ? '▸' : '▾')
-  tw.title = S.storyCollapsed ? 'Expand Top items' : 'Collapse Top items'
-  head.append(tw)
-  head.append(el('span', 'ti-title', '📌 Top items'))
+  tw.title = S.storyCollapsed ? 'Expand the business dashboard' : 'Collapse the business dashboard'
+  head.append(tw, el('span', 'ti-title', 'Business'))
   const scopeLabel = storyScopeLabel()
-  head.append(el('span', 'ti-count', `${d.items.length}/${d.max}` + (scopeLabel ? ` · ${scopeLabel}` : '')))
-  // Collapsed, the first line stays readable — the headline survives.
-  if (S.storyCollapsed && d.items.length) {
-    head.append(el('span', 'ti-peek', d.items[0].text))
-  }
+  head.append(el('span', 'ti-count', `${cards.length} release${cards.length === 1 ? '' : 's'}` + (scopeLabel ? ` · ${scopeLabel}` : '')))
+  if (S.storyCollapsed && cards.length) head.append(el('span', 'ti-peek', cards.map((c) => c.text).join(' · ')))
   const toggle = () => {
     S.storyCollapsed = !S.storyCollapsed
     localStorage.setItem('storyCollapsed', S.storyCollapsed ? '1' : '0')
@@ -3015,51 +3185,77 @@ async function execStoryStrip() {
   wrap.append(head)
   if (S.storyCollapsed) return wrap
 
-  const list = el('div', 'ti-story')
-  const editLine = (node, item) => {
-    const inp = el('input'); inp.value = item?.text ?? ''
-    inp.placeholder = 'One line of the story — Enter saves, empty removes'
-    inp.maxLength = 300
-    node.replaceWith(inp); inp.focus()
-    if (item) inp.select()
+  const row = el('div', 'dashstrip')
+  const editName = (node, card) => {
+    const inp = el('input'); inp.value = card?.text ?? ''; inp.placeholder = 'Release name'; inp.maxLength = 80
+    node.replaceWith(inp); inp.focus(); if (card) inp.select()
     let settled = false
     const finish = async (save) => {
       if (settled) return
       settled = true
       const text = inp.value.trim()
       try {
-        if (!save) { /* nothing */ }
-        else if (item) await api(`/api/story/${item.id}`, { method: 'PATCH', body: { text } })
-        else if (text) await api('/api/story', { method: 'POST', body: { text, scope } })
+        if (save && card) await api(`/api/story/${card.id}`, { method: 'PATCH', body: { text } })
+        else if (save && text) await api('/api/story', { method: 'POST', body: { text, scope: board } })
       } catch (e) { toast(e.message, 'err', 6000) }
-      go('kanban')
+      go(S.view)
     }
     inp.onkeydown = (e) => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false) }
     inp.onblur = () => finish(true)
   }
-
-  d.items.forEach((item, i) => {
-    const line = el('div', 'ti-line')
-    line.append(el('span', 'ti-num', String(i + 1)))
-    const txt = el('button', 'ti-text', item.text)
-    txt.title = 'Click to edit — emptying the line removes it'
-    txt.onclick = () => editLine(txt, item)
-    line.append(txt)
-    const rm = el('button', 'rowmenu', '✕')
-    rm.title = 'Remove this line'
-    rm.onclick = async () => { await guard(() => api(`/api/story/${item.id}`, { method: 'DELETE' }), null); go('kanban') }
-    line.append(rm)
-    list.append(line)
-  })
-  if (d.items.length < d.max) {
-    const line = el('div', 'ti-line')
-    line.append(el('span', 'ti-num blank', String(d.items.length + 1)))
-    const add = el('button', 'ti-text blank', d.items.length ? 'Add a line…' : 'Write the story — up to four lines, e.g. "Auth ships Friday; billing slips a week."')
-    add.onclick = () => editLine(add, null)
-    line.append(add)
-    list.append(line)
+  for (const pack of packs) {
+    const tile = el('div', 'dtile relcard')
+    const x = el('button', 'relx', '✕')
+    x.title = 'Delete this release'
+    x.onclick = async (e) => {
+      e.stopPropagation()
+      await guard(() => api(`/api/story/${pack.card.id}`, { method: 'DELETE' }), null)
+      go(S.view)
+    }
+    const name = el('button', 'relname', pack.card.text)
+    name.title = 'Click to rename'
+    name.onclick = () => editName(name, pack.card)
+    tile.append(x, name)
+    const editLine = (node, item) => {
+      const inp = el('input'); inp.value = item?.text ?? ''; inp.placeholder = 'Top item'; inp.maxLength = 300
+      node.replaceWith(inp); inp.focus(); if (item) inp.select()
+      let settled = false
+      const finish = async (save) => {
+        if (settled) return
+        settled = true
+        const text = inp.value.trim()
+        try {
+          if (save && item) await api(`/api/story/${item.id}`, { method: 'PATCH', body: { text } })
+          else if (save && text) await api('/api/story', { method: 'POST', body: { text, scope: 'relitem:' + pack.card.id } })
+        } catch (e) { toast(e.message, 'err', 6000) }
+        go(S.view)
+      }
+      inp.onkeydown = (e) => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false) }
+      inp.onblur = () => finish(true)
+    }
+    pack.items.forEach((item) => {
+      const line = el('div', 'ti-line')
+      const txt = el('button', 'ti-text', item.text)
+      txt.onclick = () => editLine(txt, item)
+      const rm = el('button', 'rowmenu', '✕')
+      rm.title = 'Remove this line'
+      rm.onclick = async () => { await guard(() => api(`/api/story/${item.id}`, { method: 'DELETE' }), null); go(S.view) }
+      line.append(txt, rm)
+      tile.append(line)
+    })
+    if (pack.items.length < pack.max) {
+      const add = el('button', 'ti-text blank', 'Add a line…')
+      add.onclick = () => editLine(add, null)
+      tile.append(add)
+    }
+    row.append(tile)
   }
-  wrap.append(list)
+  const addCard = el('button', 'dtile reladd')
+  addCard.title = 'Add a release card'
+  addCard.append(el('div', 'dnum', '+'), el('div', 'dlbl', 'Release'))
+  addCard.onclick = () => editName(addCard, null)
+  row.append(addCard)
+  wrap.append(row)
   return wrap
 }
 
@@ -3084,7 +3280,9 @@ function buildGanttFilterBar(d, shownCount) {
 }
 
 async function viewGantt() {
+  const seq = S.paintSeq
   if (!await ensureEpicBoard()) {
+    if (!fresh(seq)) return
     topbar(['▭ Gantt', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Gantt shows that epic only.'))
@@ -3099,6 +3297,9 @@ async function viewGantt() {
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
   const d = await api('/api/gantt?' + qs)
+  if (!fresh(seq)) return
+  const biz = await businessStrip()
+  if (!fresh(seq)) return
   topbar(['▭ Gantt',
     { el: el('span', 'ekey', epicScopeLabel()) },
     'spacer',
@@ -3158,8 +3359,10 @@ async function viewGantt() {
   const dated = bars.filter((b) => b.start && b.end)
   if (!dated.length) {
     const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
+    if (!fresh(seq)) return
     $('#view').innerHTML = ''
     $('#view').classList.add('gantthost')
+    if (biz) $('#view').append(biz)
     $('#view').append(el('div', 'empty', active
       ? 'No bars match the current filters — clear or loosen them below.'
       : 'Nothing scheduled yet.'))
@@ -3182,7 +3385,7 @@ async function viewGantt() {
   const left = el('div'); left.id = 'gleft'
   const right = el('div'); right.id = 'gright'
   const lh = el('div', 'grow head')
-  for (const [w, t] of [[30, '#'], [186, 'Summary'], [56, 'Pred'], [40, 'Dur']]) {
+  for (const [w, t] of [[30, '#'], [250, 'Summary'], [56, 'Pred'], [40, 'Dur']]) {
     const c = el('div', 'gcell', t); c.style.cssText = `width:${w}px;flex:none`; lh.append(c)
   }
   left.append(lh)
@@ -3190,9 +3393,10 @@ async function viewGantt() {
     const r = el('div', 'grow')
     const cell = (w, txt, cls) => { const c = el('div', 'gcell' + (cls ? ' ' + cls : ''), txt); c.style.cssText = `width:${w}px;flex:none`; return c }
     r.append(cell(30, String(b.serial ?? ''), 'mono'))
-    const sm = el('div', 'gcell'); sm.style.cssText = 'width:186px;flex:none'
+    const sm = el('div', 'gcell'); sm.style.cssText = 'width:250px;flex:none'
     const dot = el('span', 'bar-dot'); dot.style.cssText = `background:${barColorFor(b)};margin-right:5px`
     sm.append(dot)
+    if (b.issueKey) sm.append(keyLink(b.issueKey, 'key'))
     let d = 0
     for (let p = b.parentId, guard = 0; p && guard < 10; guard++) { d++; p = bars.find((x) => x.id === p)?.parentId }
     const mark = b.level === 'epic' ? '◆ ' : b.level === 'feat' ? '▸ ' : '↳ '
@@ -3319,8 +3523,10 @@ async function viewGantt() {
   right.append(svg); host.append(left, right)
   right.onscroll = () => { left.scrollTop = right.scrollTop }
   left.style.cssText = 'height:100%;overflow-y:hidden'
+  if (!fresh(seq)) return
   $('#view').innerHTML = ''
   $('#view').classList.add('gantthost')
+  if (biz) $('#view').append(biz)
   $('#view').append(host)
 
   // (filter bar is built by buildGanttFilterBar below, so the zero-result
@@ -3355,6 +3561,7 @@ async function viewGantt() {
 
 /* ======================= GIT (⎇) ======================= */
 async function viewGit() {
+  const seq = S.paintSeq
   try { S.admin = (await api('/api/admin/session')).admin } catch { S.admin = false }
   const st = await api('/api/git/status')
   topbar(['⎇ Git dashboard',
@@ -3514,7 +3721,7 @@ async function viewGit() {
     wt.title = c.committed_at ? new Date(c.committed_at).toLocaleString() : ''
     tr.append(wt)
     const kt = el('td')
-    for (const k of JSON.parse(c.issue_keys)) kt.append(el('span', 'chip upd', k))
+    for (const k of JSON.parse(c.issue_keys)) kt.append(keyLink(k, 'chip upd'))
     if (kt.children.length === 0) kt.append(el('span', 'chip blank', '—'))
     tr.append(kt)
     ct.querySelector('tbody').append(tr)
@@ -3524,11 +3731,13 @@ async function viewGit() {
 
   const host = el('div'); host.style.cssText = 'overflow:auto;height:100%'
   host.append(body)
+  if (!fresh(seq)) return
   $('#view').innerHTML = ''; $('#view').append(host)
 }
 
 /* ======================= ADMIN ======================= */
 async function viewAdmin() {
+  const seq = S.paintSeq
   try { S.admin = (await api('/api/admin/session')).admin } catch { S.admin = false }
   topbar(['🛡 Admin dashboard',
     { el: el('span', 'ekey', S.admin ? 'signed in' : 'passphrase required') }, 'spacer',
@@ -3545,6 +3754,7 @@ async function viewAdmin() {
     nav.append(b)
   }
   host.append(nav, body)
+  if (!fresh(seq)) return
   $('#view').innerHTML = ''; $('#view').append(host)
   if (!S.admin) {
     body.append(el('h3', null, 'Admin sign-in required'))

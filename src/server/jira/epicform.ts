@@ -40,6 +40,20 @@ export async function epicCreateForm(projectKey: string, componentName: string |
   return { fields: fields.filter((f) => f.required || f.key === 'summary') }
 }
 
+/** The next unreleased versions whose release date is still ahead, soonest first. */
+export async function nextReleases(projectKey: string, n = 4) {
+  const versions = await jira.versions(projectKey)
+  const today = new Date().toISOString().slice(0, 10)
+  const upcoming = versions
+    .filter((v) => v.name && !v.released && !v.archived && !!v.releaseDate && v.releaseDate >= today)
+    .sort((a, b) => a.releaseDate!.localeCompare(b.releaseDate!) || a.name.localeCompare(b.name))
+  return upcoming.slice(0, n).map((v) => ({
+    id: String(v.id ?? v.name),
+    name: v.name,
+    releaseDate: v.releaseDate ?? null,
+  }))
+}
+
 export async function searchEpics(projectKey: string, component: string | null, query: string) {
   const q = query.trim().replace(/"/g, '')
   const comp = (component ?? '').trim().replace(/"/g, '')

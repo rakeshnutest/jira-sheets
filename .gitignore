@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+*.key
+.jira_token
+sheets/*.tmp

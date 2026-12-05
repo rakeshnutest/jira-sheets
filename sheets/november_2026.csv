@@ -1,0 +1,37 @@
+key,kind,epic,plan_name,owner,november_scope,status,assignee,jira_summary,issue_type,url
+ENG-1003909,Epic,,ENG-1003909 RCA improvement — October: Improve RCA,,,Open,Advaith Shesh,RCA improvement,Epic,https://jira.nutanix.com/browse/ENG-1003909
+ENG-1003917,Epic,,ENG-1003917 panacea.ai chat + UI — October: Feedback and chat Improvements,,,Open,Harshit Shah,panacea.ai chat + UI,Epic,https://jira.nutanix.com/browse/ENG-1003917
+ENG-1003957,Epic,,ENG-1003957 EVAL,,,Open,Sohham Seal,EVAL,Epic,https://jira.nutanix.com/browse/ENG-1003957
+FEAT-20489,Feature,ENG-1003909,FEAT-20489 Orchestrator RCA improvement,Advaith,"Critique reliability, evidence citation, REPLAY, value agent traces",Backlog,Advaith Shesh,Orchestrator RCA improvement,Feature,https://jira.nutanix.com/browse/FEAT-20489
+FEAT-20495,Feature,ENG-1003909,FEAT-20495 Panacea Metrics,Aaditya,"Rule based anomaly, including IO and disk",Backlog,Aaditya Chandak,Panacea Metrics,Feature,https://jira.nutanix.com/browse/FEAT-20495
+FEAT-20487,Feature,ENG-1003909,FEAT-20487 Panacea testing of skills,Yogeshwar,"Skill testing, temporary skill invocation in chat and in RCA",Backlog,Yogeshwar Sherawat,Panacea testing of skills,Feature,https://jira.nutanix.com/browse/FEAT-20487
+FEAT-20493,Feature,ENG-1003909,FEAT-20493 Nurag Versioning,Yogeshwar,Versioning based NuRAG,Backlog,Yogeshwar Sherawat,Nurag Versioning,Feature,https://jira.nutanix.com/browse/FEAT-20493
+FEAT-20498,Feature,ENG-1003909,FEAT-20498 Eval improvements,Sohham,Eval improvements. October Tech Debts: Eval review and revamp,Backlog,Sohham Seal,Eval improvements,Feature,https://jira.nutanix.com/browse/FEAT-20498
+FEAT-20519,Feature,ENG-1003909,FEAT-20519 ENG RCA,Harshit,Auto analyse bugs for 2 or 3 components. Task ENG-1003952,Backlog,Harshit Shah,ENG RCA,Feature,https://jira.nutanix.com/browse/FEAT-20519
+FEAT-20521,Feature,ENG-1003909,FEAT-20521 live cluster,Advaith,QA cluster triage (debug MCP). Task ENG-1003953,Backlog,Advaith Shesh,live cluster,Feature,https://jira.nutanix.com/browse/FEAT-20521
+FEAT-20496,Feature,ENG-1003909,FEAT-20496 NKP,Sohham,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Sohham Seal,NKP,Feature,https://jira.nutanix.com/browse/FEAT-20496
+FEAT-20497,Feature,ENG-1003909,FEAT-20497 LCM,Sohham,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Sohham Seal,LCM,Feature,https://jira.nutanix.com/browse/FEAT-20497
+FEAT-20499,Feature,ENG-1003909,FEAT-20499 IAM,Mohit,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Mohit Gurnani,IAM,Feature,https://jira.nutanix.com/browse/FEAT-20499
+FEAT-20500,Feature,ENG-1003909,FEAT-20500 Files,Mohit,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Mohit Gurnani,Files,Feature,https://jira.nutanix.com/browse/FEAT-20500
+FEAT-20501,Feature,ENG-1003909,FEAT-20501 MSP,Harshit,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Harshit Shah,MSP,Feature,https://jira.nutanix.com/browse/FEAT-20501
+FEAT-20502,Feature,ENG-1003909,FEAT-20502 Diamond MCP,Harshit,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Harshit Shah,Diamond MCP,Feature,https://jira.nutanix.com/browse/FEAT-20502
+FEAT-20494,Feature,ENG-1003909,FEAT-20494 Networking,Harshit,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Harshit Shah,Networking end to end triage,Feature,https://jira.nutanix.com/browse/FEAT-20494
+FEAT-20503,Feature,ENG-1003909,FEAT-20503 AHV,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,AHV,Feature,https://jira.nutanix.com/browse/FEAT-20503
+FEAT-20504,Feature,ENG-1003909,FEAT-20504 Projects 2.0,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,Projects 2.0,Feature,https://jira.nutanix.com/browse/FEAT-20504
+FEAT-20505,Feature,ENG-1003909,FEAT-20505 SP,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,SP,Feature,https://jira.nutanix.com/browse/FEAT-20505
+FEAT-20506,Feature,ENG-1003909,FEAT-20506 NDB,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,NDB,Feature,https://jira.nutanix.com/browse/FEAT-20506
+FEAT-20507,Feature,ENG-1003909,FEAT-20507 Stargate,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,Stargate,Feature,https://jira.nutanix.com/browse/FEAT-20507
+FEAT-20508,Feature,ENG-1003909,FEAT-20508 Hardware,Advaith,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Advaith Shesh,Hardware,Feature,https://jira.nutanix.com/browse/FEAT-20508
+FEAT-20509,Feature,ENG-1003909,FEAT-20509 Calm,Yogeshwar,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Yogeshwar Sherawat,Calm,Feature,https://jira.nutanix.com/browse/FEAT-20509
+FEAT-20510,Feature,ENG-1003909,FEAT-20510 Infra,Yogeshwar,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Yogeshwar Sherawat,Infra,Feature,https://jira.nutanix.com/browse/FEAT-20510
+FEAT-20511,Feature,ENG-1003909,FEAT-20511 PC,Yogeshwar,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Yogeshwar Sherawat,PC,Feature,https://jira.nutanix.com/browse/FEAT-20511
+FEAT-20512,Feature,ENG-1003909,FEAT-20512 DR,Rakesh,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Rakesh Kumar R,DR,Feature,https://jira.nutanix.com/browse/FEAT-20512
+FEAT-20513,Feature,ENG-1003909,FEAT-20513 Curator,Rakesh,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Rakesh Kumar R,Curator,Feature,https://jira.nutanix.com/browse/FEAT-20513
+FEAT-20514,Feature,ENG-1003909,FEAT-20514 Objects,Rakesh,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Rakesh Kumar R,Objects,Feature,https://jira.nutanix.com/browse/FEAT-20514
+FEAT-20515,Feature,ENG-1003909,FEAT-20515 Cassandra,Rakesh,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Rakesh Kumar R,Cassandra,Feature,https://jira.nutanix.com/browse/FEAT-20515
+FEAT-20516,Feature,ENG-1003909,FEAT-20516 log parsing,Aaditya,"3-4 oncall tickets a week, RCA improvements, and 3-4 skills",Backlog,Aaditya Chandak,log parsing,Feature,https://jira.nutanix.com/browse/FEAT-20516
+FEAT-20491,Feature,ENG-1003917,FEAT-20491 Chat improvement,Harshit,Regenerate the AI summary for insights. Create skill commands ENG-979180,Backlog,Harshit Shah,Chat improvement,Feature,https://jira.nutanix.com/browse/FEAT-20491
+FEAT-20492,Feature,ENG-1003917,FEAT-20492 UI improvements,Harshit,"UI improvements. iframe for insights ENG-1004010, Aaditya",Backlog,Harshit Shah,UI improvements,Feature,https://jira.nutanix.com/browse/FEAT-20492
+FEAT-20517,Feature,ENG-1003917,FEAT-20517 AI Summary,Sohham,Task ENG-1003887 | Open on this epic,Backlog,Sohham Seal,AI Summary,Feature,https://jira.nutanix.com/browse/FEAT-20517
+FEAT-20522,Feature,ENG-1003957,FEAT-20522 EVAL,Sohham,EVAL operation. Task ENG-1003959,Backlog,Sohham Seal,EVAL,Feature,https://jira.nutanix.com/browse/FEAT-20522
+FEAT-20490,Feature,ENG-1003909,FEAT-20490 Data hub integration into Panacea,Sohham,Data hub ingestion into the NuRAG. Task ENG-1003912. Epic ENG-1003909,Backlog,Sohham Seal,Data hub integration into Panacea,Feature,https://jira.nutanix.com/browse/FEAT-20490

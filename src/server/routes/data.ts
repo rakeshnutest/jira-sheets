@@ -30,11 +30,98 @@ const today = () => new Date().toISOString().slice(0, 10)
 const daysBetween = (a: string, b: string) =>
   Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86_400_000)
 
-function dirtyCount(rowId: number): number {
-  return get<{ n: number }>('SELECT COUNT(*) n FROM cell WHERE row_id=? AND dirty=1', rowId)?.n ?? 0
+/**
+ * Batch hydration context (§18.4 performance contract).
+ *
+ * hydrate() needs ~a dozen lookups per row; issued per-row that is thousands
+ * of queries per board request and was measured at ~100 req/s under load.
+ * Request handlers wrap their hydration in withHydrateCtx(), which prefetches
+ * the whole workbook's rows/cells/labels/deps/comments in EIGHT set-based
+ * queries; hydrate() then reads from maps. With no context active, hydrate()
+ * falls back to the per-row queries — behavior is identical either way, and
+ * the test suite pins that.
+ */
+type CellRec = { row_id: number; key: string; kind: string; value: string | null; dirty: number }
+type HCtx = {
+  wbId: number
+  rowById: Map<number, RowRec>
+  cellsByRow: Map<number, CellRec[]>
+  labelsByRow: Map<number, string[]>
+  depsByRow: Map<number, Array<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>>
+  commentAgg: Map<number, { n: number; t: number | null }>
+  lastCommentByRow: Map<number, { author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>
+  spawnedByRow: Map<number, Array<{ created_issue_key: string | null; template_id: string }>>
+  sheetById: Map<number, { workbook_id: number; comments_cleared_at: number | null; short_code: string | null }>
+  inheritKeys: string[]
+}
+let HC: HCtx | null = null
+
+function buildHydrateCtx(wbId: number): HCtx {
+  const rowById = new Map<number, RowRec>()
+  // every row, deleted included — parent walks must never dead-end
+  for (const r of all<RowRec>(
+    'SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id WHERE s.workbook_id=?', wbId,
+  )) rowById.set(r.id, r)
+
+  const cellsByRow = new Map<number, CellRec[]>()
+  for (const c of all<CellRec>(
+    `SELECT c.row_id, f.key, f.kind, c.value, c.dirty
+       FROM cell c JOIN field_def f ON f.id=c.field_id WHERE f.workbook_id=?`, wbId,
+  )) { (cellsByRow.get(c.row_id) ?? cellsByRow.set(c.row_id, []).get(c.row_id)!).push(c) }
+
+  const labelsByRow = new Map<number, string[]>()
+  for (const l of all<{ row_id: number; name: string }>(
+    `SELECT rl.row_id, rl.name FROM row_label rl
+       JOIN row r ON r.id=rl.row_id JOIN sheet s ON s.id=r.sheet_id
+      WHERE s.workbook_id=? ORDER BY rl.name`, wbId,
+  )) { (labelsByRow.get(l.row_id) ?? labelsByRow.set(l.row_id, []).get(l.row_id)!).push(l.name) }
+
+  const depsByRow = new Map<number, Array<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>>()
+  for (const d of all<{ succ_row_id: number; id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
+    `SELECT d.succ_row_id, d.id, d.pred_row_id, d.dep_type, d.lag, d.cross_sheet
+       FROM row_dependency d JOIN row r ON r.id=d.succ_row_id JOIN sheet s ON s.id=r.sheet_id
+      WHERE s.workbook_id=?`, wbId,
+  )) { (depsByRow.get(d.succ_row_id) ?? depsByRow.set(d.succ_row_id, []).get(d.succ_row_id)!).push(d) }
+
+  const commentAgg = new Map<number, { n: number; t: number | null }>()
+  for (const c of all<{ row_id: number; n: number; t: number | null }>(
+    'SELECT row_id, COUNT(*) n, MAX(COALESCE(jira_created_at, created_at)) t FROM comment GROUP BY row_id',
+  )) commentAgg.set(c.row_id, { n: c.n, t: c.t })
+
+  const lastCommentByRow = new Map<number, { author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>()
+  for (const c of all<{ row_id: number; author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>(
+    `SELECT row_id, author_display, author_name, body,
+            COALESCE(jira_created_at, created_at) at, post_state
+       FROM comment ORDER BY row_id, COALESCE(jira_created_at, created_at) DESC`,
+  )) { if (!lastCommentByRow.has(c.row_id)) lastCommentByRow.set(c.row_id, c) }
+
+  const spawnedByRow = new Map<number, Array<{ created_issue_key: string | null; template_id: string }>>()
+  for (const sp of all<{ source_row_id: number; created_issue_key: string | null; template_id: string }>(
+    "SELECT source_row_id, created_issue_key, template_id FROM spawn_record WHERE status='done'",
+  )) { (spawnedByRow.get(sp.source_row_id) ?? spawnedByRow.set(sp.source_row_id, []).get(sp.source_row_id)!).push(sp) }
+
+  const sheetById = new Map<number, { workbook_id: number; comments_cleared_at: number | null; short_code: string | null }>()
+  for (const sh of all<{ id: number; workbook_id: number; comments_cleared_at: number | null; short_code: string | null }>(
+    'SELECT id, workbook_id, comments_cleared_at, short_code FROM sheet WHERE workbook_id=?', wbId,
+  )) sheetById.set(sh.id, sh)
+
+  return {
+    wbId, rowById, cellsByRow, labelsByRow, depsByRow, commentAgg,
+    lastCommentByRow, spawnedByRow, sheetById, inheritKeys: inheritableKeys(wbId),
+  }
+}
+
+/** Reentrant: nested wraps reuse the outer context (export loops over sheetRows). */
+function withHydrateCtx<T>(wbId: number, fn: () => T): T {
+  if (HC) return fn()
+  HC = buildHydrateCtx(wbId)
+  try { return fn() } finally { HC = null }
 }
 
 /** The FEAT a row belongs to — shown as a breadcrumb on board cards. */
+function rowLookup(id: number): RowRec | undefined {
+  return HC ? HC.rowById.get(id) : get<RowRec>('SELECT * FROM row WHERE id=?', id)
+}
 function featOfRow(r: RowRec): { id: number; key: string | null; name: string; color: string | null } | null {
   let cur: RowRec | undefined = r
   let guard = 0
@@ -43,7 +130,7 @@ function featOfRow(r: RowRec): { id: number; key: string | null; name: string; c
       return { id: cur.id, key: cur.issue_key, name: cur.summary, color: cur.bar_color }
     }
     if (!cur.parent_row_id) return null
-    cur = get<RowRec>('SELECT * FROM row WHERE id=?', cur.parent_row_id)
+    cur = rowLookup(cur.parent_row_id)
   }
   return null
 }
@@ -59,6 +146,18 @@ function inheritableKeys(workbookId: number): string[] {
 
 /** The nearest ancestor that has an explicit value for this field. */
 function inheritedValue(rowId: number, key: string): { value: unknown; fromId: number; fromSummary: string; fromLevel: string } | null {
+  if (HC) {
+    let cur = HC.rowById.get(rowId)
+    let guard = 0
+    while (cur?.parent_row_id && guard++ < 10) {
+      const p = HC.rowById.get(cur.parent_row_id)
+      if (!p) return null
+      const hit = (HC.cellsByRow.get(p.id) ?? []).find((c) => c.key === key && c.value != null)
+      if (hit?.value) return { value: JSON.parse(hit.value), fromId: p.id, fromSummary: p.summary, fromLevel: p.level }
+      cur = p
+    }
+    return null
+  }
   let cur = get<{ parent_row_id: number | null }>('SELECT parent_row_id FROM row WHERE id=?', rowId)
   let guard = 0
   while (cur?.parent_row_id && guard++ < 10) {
@@ -77,10 +176,12 @@ function inheritedValue(rowId: number, key: string): { value: unknown; fromId: n
 }
 
 function hydrate(r: RowRec) {
-  const cells = all<{ key: string; kind: string; value: string | null; dirty: number }>(
-    `SELECT f.key, f.kind, c.value, c.dirty FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=?`,
-    r.id,
-  )
+  const cells = HC
+    ? (HC.cellsByRow.get(r.id) ?? [])
+    : all<{ key: string; kind: string; value: string | null; dirty: number }>(
+        `SELECT f.key, f.kind, c.value, c.dirty FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=?`,
+        r.id,
+      )
   const values: Record<string, unknown> = {}
   const dirtyFields: string[] = []
   for (const c of cells) {
@@ -89,9 +190,11 @@ function hydrate(r: RowRec) {
   }
   // Fill blanks from the nearest ancestor, flagged so the UI can show it as
   // inherited rather than passing it off as the row's own value.
-  const wbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)?.workbook_id ?? 0
+  const inhKeys = HC ? HC.inheritKeys : inheritableKeys(
+    get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)?.workbook_id ?? 0,
+  )
   const inheritedFrom: Record<string, { from: string; level: string }> = {}
-  for (const key of inheritableKeys(wbId)) {
+  for (const key of inhKeys) {
     if (values[key] != null) continue
     const inh = inheritedValue(r.id, key)
     if (inh) {
@@ -99,13 +202,20 @@ function hydrate(r: RowRec) {
       inheritedFrom[key] = { from: inh.fromSummary, level: inh.fromLevel }
     }
   }
-  const rawPreds = all<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
-    'SELECT id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency WHERE succ_row_id=?', r.id,
-  ).map((d) => {
-    const p = get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null }>(
-      'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end FROM row WHERE id=?', d.pred_row_id,
-    )
-    const code = get<{ short_code: string | null }>('SELECT short_code FROM sheet WHERE id=?', p?.sheet_id ?? 0)?.short_code
+  const rawDeps = HC
+    ? (HC.depsByRow.get(r.id) ?? [])
+    : all<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
+        'SELECT id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency WHERE succ_row_id=?', r.id,
+      )
+  const rawPreds = rawDeps.map((d) => {
+    const p = HC
+      ? HC.rowById.get(d.pred_row_id)
+      : get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null }>(
+          'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end FROM row WHERE id=?', d.pred_row_id,
+        )
+    const code = HC
+      ? HC.sheetById.get((p as RowRec | undefined)?.sheet_id ?? 0)?.short_code
+      : get<{ short_code: string | null }>('SELECT short_code FROM sheet WHERE id=?', p?.sheet_id ?? 0)?.short_code
     // Which date this predecessor alone would impose. The engine takes the MAX
     // across all of them, so the one matching that max is the binding
     // constraint — the answer to "why does this start here?".
@@ -153,22 +263,32 @@ function hydrate(r: RowRec) {
         dueInDays: dueSoon && r.computed_end ? daysBetween(t, r.computed_end) : null,
       }
     })(),
-    syncState: r.sync_state, dirty: dirtyCount(r.id), dirtyFields,
+    syncState: r.sync_state, dirty: dirtyFields.length, dirtyFields,
     feat: r.level === 'feat' ? null : featOfRow(r),
-    labels: all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', r.id).map((x) => x.name),
-    comments: get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', r.id)?.n ?? 0,
+    labels: HC
+      ? (HC.labelsByRow.get(r.id) ?? [])
+      : all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', r.id).map((x) => x.name),
+    comments: HC
+      ? (HC.commentAgg.get(r.id)?.n ?? 0)
+      : get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', r.id)?.n ?? 0,
     ...(() => {
-      const clearedAt = get<{ comments_cleared_at: number | null }>(
-        'SELECT comments_cleared_at FROM sheet WHERE id=?', r.sheet_id,
-      )?.comments_cleared_at ?? null
-      const last = get<{ t: number | null }>(
-        'SELECT MAX(COALESCE(jira_created_at, created_at)) t FROM comment WHERE row_id=?', r.id,
-      )?.t ?? null
-      const lastComment = get<{ author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>(
-        `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at, post_state
-           FROM comment WHERE row_id=? ORDER BY COALESCE(jira_created_at, created_at) DESC LIMIT 1`,
-        r.id,
-      )
+      const clearedAt = (HC
+        ? HC.sheetById.get(r.sheet_id)?.comments_cleared_at
+        : get<{ comments_cleared_at: number | null }>(
+            'SELECT comments_cleared_at FROM sheet WHERE id=?', r.sheet_id,
+          )?.comments_cleared_at) ?? null
+      const last = (HC
+        ? HC.commentAgg.get(r.id)?.t
+        : get<{ t: number | null }>(
+            'SELECT MAX(COALESCE(jira_created_at, created_at)) t FROM comment WHERE row_id=?', r.id,
+          )?.t) ?? null
+      const lastComment = HC
+        ? HC.lastCommentByRow.get(r.id) ?? null
+        : get<{ author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>(
+            `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at, post_state
+               FROM comment WHERE row_id=? ORDER BY COALESCE(jira_created_at, created_at) DESC LIMIT 1`,
+            r.id,
+          )
       return {
         lastCommentAt: last,
         lastComment: lastComment
@@ -185,17 +305,22 @@ function hydrate(r: RowRec) {
         commentedSinceClear: last != null && (clearedAt == null || last > clearedAt),
       }
     })(),
-    spawned: all<{ created_issue_key: string | null; template_id: string }>(
-      "SELECT created_issue_key, template_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
-    ),
+    spawned: HC
+      ? (HC.spawnedByRow.get(r.id) ?? [])
+      : all<{ created_issue_key: string | null; template_id: string }>(
+          "SELECT created_issue_key, template_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
+        ),
     predecessors: preds,
     values,
     inheritedFrom,
   }
 }
 
-const sheetRows = (sheetId: number) =>
-  all<RowRec>('SELECT * FROM row WHERE sheet_id=? AND deleted_at IS NULL ORDER BY position', sheetId).map(hydrate)
+const sheetRows = (sheetId: number) => {
+  const wbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', sheetId)?.workbook_id ?? 0
+  return withHydrateCtx(wbId, () =>
+    all<RowRec>('SELECT * FROM row WHERE sheet_id=? AND deleted_at IS NULL ORDER BY position', sheetId).map(hydrate))
+}
 
 export function registerData(app: FastifyInstance) {
   /** Everything the shell needs in one call. */
@@ -484,11 +609,11 @@ export function registerData(app: FastifyInstance) {
       const wantFeats = fbRaw.filter((n) => n > 0)
       const wantCommit = parseCommitFilter(req.query.commit)
 
-      const rows = all<RowRec>(
+      const rows = withHydrateCtx(wb.id, () => all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
           WHERE s.workbook_id=? AND r.deleted_at IS NULL AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
         wb.id,
-      ).map(hydrate)
+      ).map(hydrate))
 
       const match = (r: ReturnType<typeof hydrate>) => {
         if (cbNone || fbNone) return false
@@ -564,12 +689,12 @@ export function registerData(app: FastifyInstance) {
       const selectedNone = rawIds.includes(-1)   // explicit "Uncheck all"
       const ids = rawIds.filter((n) => Number.isInteger(n) && n > 0)
 
-      let rows = all<RowRec>(
+      let rows = withHydrateCtx(wb.id, () => all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
           WHERE s.workbook_id=? AND r.deleted_at IS NULL
             AND r.level NOT IN ('feat','epic') ORDER BY s.position, r.position`,
         wb.id,
-      ).map(hydrate)
+      ).map(hydrate))
       if (selectedNone) rows = []
       else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
       // FEAT scoping, same sentinel semantics: -1 = explicitly none.
@@ -642,13 +767,13 @@ export function registerData(app: FastifyInstance) {
       const scope = req.query.scope === 'global' ? 'global' : 'sheet'
       const pull = req.query.pull ?? (scope === 'global' ? 'feat' : 'all')
 
-      let rows = all<RowRec>(
+      let rows = withHydrateCtx(wb.id, () => all<RowRec>(
         scope === 'global'
           ? `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
                WHERE s.workbook_id=? AND r.deleted_at IS NULL ORDER BY s.position, r.position`
           : `SELECT r.* FROM row r WHERE r.sheet_id=? AND r.deleted_at IS NULL ORDER BY r.position`,
         scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
-      ).map(hydrate)
+      ).map(hydrate))
 
       // FEAT ancestor of any row — needed to lift dependencies when rolling up
       const parentOf = new Map(rows.map((r) => [r.id, r.parentId]))
@@ -833,6 +958,7 @@ export function registerData(app: FastifyInstance) {
       }
       const ops: JiraOp[] = []
       const skipped: SkipReport[] = []
+      withHydrateCtx(wb.id, () => {
       for (const sh of sheets) {
         for (const r of sheetRows(sh.id)) {
           if (rowFilter && r.id !== rowFilter) continue
@@ -858,6 +984,7 @@ export function registerData(app: FastifyInstance) {
           skipped.push(...compiled.skipped)
         }
       }
+      })
       // One group per Chia row: creating a task that carries a link is two
       // calls (create, then comment) — the group + seq make the order explicit.
       const groups: Array<{ group: string; rowId: number; key: string | null; summary: string; calls: number }> = []
@@ -963,6 +1090,8 @@ export function registerData(app: FastifyInstance) {
 
       type Out = Record<string, string | number>
       const data: Out[] = []
+      const exportWbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', sheets[0]!.id)?.workbook_id ?? 0
+      withHydrateCtx(exportWbId, () => {
       for (const sh of sheets) {
         for (const r of sheetRows(sh.id)) {
           if (!tabKeeps(r)) continue
@@ -1053,6 +1182,7 @@ export function registerData(app: FastifyInstance) {
           }
         }
       }
+      })
 
       // ?save=1 → write straight into the user's Downloads folder. This app
       // runs on the user's own machine, and browser download managers (and

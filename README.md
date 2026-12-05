@@ -47,6 +47,28 @@ Unattended:
 native dependencies**, so the install cannot fail on a host without build
 tools) and a Jira DC >= 8.14 Personal Access Token.
 
+### Running on another machine
+
+Everything needed ships in the repo (lockfile included); nothing is generated
+locally that a fresh clone lacks. Three equivalent paths:
+
+```bash
+# 1. the installer — auto-detects systemd (Linux) or launchd (macOS)
+git clone https://github.com/rkuma238/jira-sheets && cd jira-sheets
+./install.sh --port 8080
+
+# 2. bare — any OS with Node >= 22.5
+npm ci && PORT=8080 npm start
+
+# 3. Docker — config via env, state in the volume
+docker build -t chia . && docker run -d -p 8080:8080 -v chia-data:/app/data chia
+```
+
+A fresh `git clone` → `npm ci` → `npm test` passes the whole 107-test suite
+(verified) — the repo is self-sufficient. To MOVE an existing install, copy
+`data/` (the SQLite DB **and `data/.kek`** — without the KEK the stored
+tokens are unrecoverable) and re-run the installer.
+
 ---
 
 ## Current state
@@ -58,7 +80,8 @@ tools) and a Jira DC >= 8.14 Personal Access Token.
 | ✅ **UI workflow** | Kanban landing page with a collapsible dashboard strip, sheet grid, commit board, pinned board, Gantt, admin dashboard — epic/FEAT/commit filters saved per browser |
 | ✅ **Jira write-path design** | per-type field mapping (`config/jira.mapping.ts`) + push compiler: one Chia change → grouped, ordered Jira DC REST v2 calls with a skipped-fields report; mandatory-at-creation fields per type (admin-overridable) |
 | ✅ **MCP** | `POST /mcp` (streamable-HTTP) + stdio twin, 39 tools, Jira-key addressing — see `docs/MCP.md` |
-| ✅ **Tests** | 106 across six suites (`npm test`) + headless-Chrome UI smoke (`npm run test:ui`) |
+| ✅ **Tests** | 107 across six suites (`npm test`) + headless-Chrome UI smoke (`npm run test:ui`) |
+| ✅ **Capacity** | measured ~1,100 req/s/process on the hot endpoints (`npm run load`) → ~21× headroom for 5000 users at 10% concurrency — SPEC §18.10 |
 | ⬜ next | live Jira replay: walking the compiled payload groups against a real instance (apply engine + conflict handling) |
 
 Open `http://localhost:8080/`. The wizard walks through the Jira connection and
@@ -109,6 +132,7 @@ npm test                       # unit + API suite (boots a throwaway server)
 npm run test:ui                # renders the SPA in headless Chrome, asserts the shell
 npm run test:all               # both
 npm run mcp                    # MCP stdio server (or just POST /mcp on the app)
+npm run load                   # capacity benchmark (throwaway instance, SPEC §18.10)
 ./uninstall.sh                 # stop + remove .env, KEEPS data/
 ./uninstall.sh --purge         # also delete data/ (asks for confirmation)
 ```

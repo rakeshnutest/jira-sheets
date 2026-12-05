@@ -2722,3 +2722,42 @@ instance. Release habit: run the loop script (20–50 iterations) before
 pushing; keep `git diff --cached` free of .env/.kek/.db (the standing
 pre-commit grep). A rebuild is DONE when all six suites pass unmodified —
 they encode the contracts, not the implementation.
+
+### 18.10 Capacity — measured, not assumed (December 2026)
+
+The 5000-user claim is backed by `npm run load` (tests/load.mjs, zero-dep
+harness: boots a throwaway instance, seeds ~127 rows across 7 epics, then
+drives the hot endpoints — board, rows, gantt, bootstrap — plus a 95/5
+read/write mix over keep-alive connections).
+
+Measured on one Apple M4 core, single process, after the batch-hydration
+work:
+
+| scenario | conns | req/s | p50 | p95 | errors |
+|---|---|---|---|---|---|
+| reads | 50 | ~1,070 | 45 ms | 49 ms | 0 |
+| mixed 95r/5w | 50 | ~1,100 | 44 ms | 57 ms | 0 |
+| reads/mixed | 200–500 | ~1,050–1,220 | 80–310 ms | — | connection-storm SYN drops only (macOS somaxconn=128; absorbed by Linux defaults or any reverse proxy) |
+
+Capacity model: 5000 registered users, 10% concurrently active, one view
+refresh every 10 s → ~50 req/s sustained. Measured floor ≈ 1,050 req/s →
+**~21× headroom**; even an aggressive 100%-active/30 s-refresh model
+(~170 req/s) leaves 6×. Writes are human-paced (dozens/s at most) — far
+under the single-writer WAL ceiling.
+
+What made it fast — and what a rebuilder must keep:
+- **Batch hydration** (`withHydrateCtx` in routes/data.ts): request handlers
+  prefetch the workbook's rows/cells/labels/deps/comment aggregates in
+  EIGHT set queries and hydrate() reads from maps; per-row it was ~12
+  queries × N rows and measured 10× slower (104 req/s). The per-row
+  fallback path stays for single-row callers, and the suite pins that both
+  paths agree.
+- **Prepared-statement cache** (db/index.ts): the app issues a finite set of
+  distinct SQL strings; caching the prepared handles halves small-query
+  overhead.
+- **listen backlog 1024** (index.ts): absorbs first-contact connection
+  bursts; the OS clamps to its own somaxconn.
+
+Past ~5× these numbers: run several processes behind nginx with sticky
+routing per workbook, or take the §12.2 Postgres swap. Neither is needed
+for 5000 users.

@@ -17,7 +17,8 @@
     "test": "node --no-warnings=ExperimentalWarning --experimental-strip-types --test 'tests/*.test.mjs'",
     "test:ui": "bash tests/ui-smoke.sh",
     "test:all": "npm test && npm run test:ui",
-    "mcp": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/mcp/server.ts"
+    "mcp": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/mcp/server.ts",
+    "load": "node --no-warnings=ExperimentalWarning --experimental-strip-types tests/load.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

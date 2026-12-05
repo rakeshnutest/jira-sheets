@@ -1,0 +1,12 @@
+node_modules
+data
+.env
+*.log
+.DS_Store
+*.png
+.playwright-mcp
+.git
+docs
+tests
+install.sh
+uninstall.sh

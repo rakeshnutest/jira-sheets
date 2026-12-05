@@ -110,7 +110,9 @@ async function main() {
   seedAdminLogin()
 
   const app = await build()
-  await app.listen({ port: env.port, host: env.host })
+  // backlog: absorb connection bursts (hundreds of first-time clients at
+  // once) instead of dropping SYNs; the OS clamps to its own somaxconn.
+  await app.listen({ port: env.port, host: env.host, backlog: 1024 })
 
   const cred = status()
   const todo = unresolved().length

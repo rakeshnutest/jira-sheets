@@ -110,23 +110,8 @@ function stageChip(stage, blocked, gateLocked, statusName) {
   if (gateLocked) { const l = el('span', 'lock', '🔒'); l.title = 'Close gate: needs a Gerrit or design link'; n.append(l) }
   return n
 }
-const JIRA_STATUSES = [
-  ['Open', 'to_start'],
-  ['Reopened', 'to_start'],
-  ['Need Info', 'testing_pending'],
-  ['In Progress', 'in_progress'],
-  ['Resolved', 'done'],
-  ['Closed', 'done'],
-]
-const PIPELINE_STATUS = {
-  to_start: 'Open', in_progress: 'In Progress', done: 'Resolved',
-  testing_pending: 'Need Info', testing_done: 'Resolved', automation_done: 'Resolved',
-}
-function jiraStatusLabel(stage, statusName) {
-  const pipeline = (stage ?? '').replace(/_/g, ' ')
-  const name = (statusName ?? '').trim()
-  if (name && name.toLowerCase() !== pipeline && name.toLowerCase() !== (STAGE_LABEL[stage] ?? '').toLowerCase()) return name
-  return PIPELINE_STATUS[stage] ?? STAGE_LABEL[stage] ?? name ?? pipeline
+function jiraStatusLabel(stage, _statusName) {
+  return STAGE_LABEL[stage] ?? (stage ?? '').replace(/_/g, ' ')
 }
 const KIND_LABEL = { epic: 'EPIC', feat: 'FEAT', task: 'TASK', bug: 'BUG', subtask: 'SUB' }
 function commitChip(v) {
@@ -580,7 +565,12 @@ function renderRail() {
   for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['pinned', '📌', 'Pinned board'], ['gantt', '▭', 'Gantt'], ['git', '⎇', 'Git dashboard'], ['admin', '🛡', 'Admin dashboard']]) {
     const b = el('button', 'navbtn' + (S.view === id ? ' active' : ''))
     b.append(el('span', 'ic', ic), el('span', null, label))
-    b.onclick = () => { if (id === 'kanban' || id === 'gantt') S.boardEpicId = null; go(id) }
+    b.onclick = async () => {
+      if (id === 'kanban' || id === 'gantt') {
+        if (!await ensureEpicBoard()) { toast('Select an epic first'); return }
+      }
+      go(id)
+    }
     foot.append(b)
   }
 }
@@ -706,7 +696,7 @@ async function viewSheet() {
       try {
         const pulled = await api(`/api/rows/${epicFocus.id}/pull-tree`, { method: 'POST' })
         S.treeLoaded.add(epicFocus.id)
-        if (pulled.created) {
+        if (pulled.created || pulled.updated) {
           rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
           S.rows = rows
           S.sheetRows[S.sheetId] = rows
@@ -1373,14 +1363,11 @@ async function setCell(r, key, value, quiet) {
 /* ---------- stage / commit / blocked ---------- */
 function stageMenu(anchor, r) {
   popover(anchor, (p, close) => {
-    p.append(el('div', 'hd', 'Jira status'))
-    const choices = [...JIRA_STATUSES]
-    const current = jiraStatusLabel(r.stage, r.statusName)
-    if (current && !choices.some(([name]) => name === current)) choices.unshift([current, r.stage])
-    for (const [name, stage] of choices) {
-      const b = el('button'); b.append(stageChip(stage, false, false, name))
-      if (name === current) b.append(el('span', null, '✓'))
-      b.onclick = async () => { close(); await setStage(r, stage, name) }
+    p.append(el('div', 'hd', 'Stage'))
+    for (const s of STAGES) {
+      const b = el('button'); b.append(stageChip(s, false, false))
+      if (s === r.stage) b.append(el('span', null, '✓'))
+      b.onclick = async () => { close(); await setStage(r, s) }
       p.append(b)
     }
     p.append(el('div', 'sep'))
@@ -2444,6 +2431,32 @@ function featFilterNode(feats, dest = 'gantt') {
   })
   return b
 }
+async function ensureEpicBoard() {
+  let rows = S.sheetRows[S.sheetId] ?? []
+  if (!rows.length && S.sheetId) {
+    try {
+      rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
+      S.sheetRows[S.sheetId] = rows
+    } catch { rows = [] }
+  }
+  const epic = rows.find((r) => r.id === S.boardEpicId && r.level === 'epic')
+    ?? rows.find((r) => r.id === S.focusEpicId && r.level === 'epic')
+    ?? rows.find((r) => r.level === 'epic')
+  if (!epic) return null
+  S.boardEpicId = epic.id
+  S.focusEpicId = epic.id
+  S.sheetId = epic.sheetId ?? S.sheetId
+  return epic.id
+}
+
+function featsOnEpic(feats) {
+  if (!S.boardEpicId) return feats
+  const ids = new Set((S.sheetRows[S.sheetId] ?? [])
+    .filter((r) => r.level === 'feat' && r.parentId === S.boardEpicId)
+    .map((r) => r.id))
+  return feats.filter((f) => ids.has(f.id))
+}
+
 function boardEpicName() {
   if (!S.boardEpicId) return null
   for (const list of Object.values(S.sheetRows ?? {})) {
@@ -2625,6 +2638,12 @@ function filterBar(shown, total, which) {
 /* ======================= KANBAN ======================= */
 async function viewKanban(opts = {}) {
   const pinnedBoard = !!opts.pinned
+  if (!pinnedBoard && !await ensureEpicBoard()) {
+    topbar(['⊞ Kanban', 'spacer'])
+    $('#view').innerHTML = ''
+    $('#view').append(el('div', 'empty', 'Select an epic. Kanban shows that epic only.'))
+    return
+  }
   const qs = new URLSearchParams()
   if (pinnedBoard) qs.set('pinned', '1')
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
@@ -2641,8 +2660,7 @@ async function viewKanban(opts = {}) {
       ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked${S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ', commit state ignored'}`
       : epicSelLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ' · committed work only')) },
     'spacer',
-    epicFilterButton(),
-    { el: featFilterNode(d.feats ?? [], pinnedBoard ? 'pinned' : 'kanban') },
+    { el: featFilterNode(featsOnEpic(d.feats ?? []), pinnedBoard ? 'pinned' : 'kanban') },
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
       title: 'One click: marks every current comment as seen. Nothing is deleted — rows commented on afterwards get their ✓ back.',
       onClick: async () => {
@@ -2848,46 +2866,35 @@ function buildGanttFilterBar(d, shownCount) {
   fb.append(cnt)
   if (active) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); S.epicSel.clear(); go('gantt') }
+    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); go('gantt') }
     fb.append(c)
   }
   return fb
 }
 
 async function viewGantt() {
-  // One epic checked → the full task tree for it. Several (or all) → FEAT
-  // rollup, where cross-epic lines are the point. No separate scope toggle:
-  // the Epics dropdown IS the scope.
-  const realEpics = [...S.epicSel].filter((x) => x > 0)
-  const singleEpic = !S.boardEpicId && !S.epicSel.has(-1) && realEpics.length === 1 ? realEpics[0] : null
-  S.ganttColor = (S.boardEpicId || singleEpic) ? 'feat' : 'epic'
-  const qs = new URLSearchParams(S.boardEpicId
-    ? { scope: 'sheet', sheetId: String(S.sheetId), pull: 'all', epicId: String(S.boardEpicId) }
-    : singleEpic
-      ? { scope: 'sheet', sheetId: String(singleEpic), pull: 'all' }
-      : { scope: 'global', pull: 'feat' })
-  if (!S.boardEpicId && !singleEpic && S.epicSel.size) qs.set('sheetIds', [...S.epicSel].join(','))
+  if (!await ensureEpicBoard()) {
+    topbar(['▭ Gantt', 'spacer'])
+    $('#view').innerHTML = ''
+    $('#view').append(el('div', 'empty', 'Select an epic. Gantt shows that epic only.'))
+    return
+  }
+  S.ganttColor = 'feat'
+  const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all', epicId: String(S.boardEpicId) })
   if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
   const d = await api('/api/gantt?' + qs)
   topbar(['▭ Gantt',
-    { el: el('span', 'ekey', S.boardEpicId
-      ? `${boardEpicName() ?? ''} · task detail`
-      : singleEpic
-      ? `${S.boot.sheets.find((x) => x.id === singleEpic)?.name ?? ''} · task detail`
-      : `${epicSelLabel()} · FEAT rollup — check a single epic for task detail`) },
+    { el: el('span', 'ekey', `${boardEpicName() ?? 'Epic'} · this epic only`) },
     'spacer',
-    { el: epicFilterNode() },
-    { el: featFilterNode(d.feats ?? []) },
+    { el: featFilterNode(featsOnEpic(d.feats ?? [])) },
     { label: '⊞ Kanban items', pressed: S.ganttKanbanOnly,
       title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
       onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt') } },
     { label: '⟳ Recompute', onClick: async () => { const r = await api('/api/schedule/recompute', { method: 'POST' }); toast(`Recomputed ${r.updated} rows · ${r.criticalPath.length} critical`); go('gantt') } },
-    ...jiraButtons(singleEpic
-      ? { sheetId: singleEpic, label: `Gantt — ${S.boot.sheets.find((x) => x.id === singleEpic)?.name ?? ''}` }
-      : { label: `Gantt — ${epicSelLabel()}` }),
+    ...jiraButtons({ label: `Gantt — ${boardEpicName() ?? 'epic'}` }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
 
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''

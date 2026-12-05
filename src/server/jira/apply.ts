@@ -213,12 +213,14 @@ export async function replayGroups(ops: JiraOp[], opts: ReplayOptions): Promise<
 export function stageFromStatus(name: string | null | undefined): string | null {
   const n = (name ?? '').trim().toLowerCase()
   if (!n) return null
-  if (/to do|to start|open|backlog|new/.test(n)) return 'to_start'
-  if (/in progress|in development|in review/.test(n)) return 'in_progress'
-  if (/testing pending|ready for test/.test(n)) return 'testing_pending'
-  if (/testing done|tested/.test(n)) return 'testing_done'
-  if (/automation done/.test(n)) return 'automation_done'
-  if (/done|closed|resolved/.test(n)) return 'done'
+  // Whole status names only. "reopened" must not match "open", and it is
+  // still "to start" — the sheet does not grow a Reopened stage.
+  if (n === 'reopened' || n === 'open' || n === 'to do' || n === 'to start' || n === 'backlog' || n === 'new') return 'to_start'
+  if (n === 'need info' || n === 'testing pending' || n === 'ready for test') return 'testing_pending'
+  if (n === 'in progress' || n === 'in development' || n === 'in review') return 'in_progress'
+  if (n === 'testing done' || n === 'tested') return 'testing_done'
+  if (n === 'automation done') return 'automation_done'
+  if (n === 'done' || n === 'closed' || n === 'resolved') return 'done'
   return null
 }
 

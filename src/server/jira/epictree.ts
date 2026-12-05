@@ -1,7 +1,8 @@
 /**
  * Pull the Jira issues that belong to one epic into the sheet.
- * Story → FEAT under the epic. Task → TASK under its story, or under the
- * epic when Jira only set Epic Link. Sub-task → under its parent.
+ * Feature (FEAT-*) and Story → FEAT under the epic. A task linked to one of
+ * those sits under the FEAT. A task with only the epic link stays under the
+ * epic. Sub-task → under its parent.
  */
 import { all, get, run, tx, now } from '../db/index.ts'
 import { request } from './client.ts'
@@ -25,7 +26,26 @@ type Issue = {
     updated?: string
     components?: Array<{ name?: string }>
     fixVersions?: Array<{ name?: string }>
+    issuelinks?: Array<{
+      inwardIssue?: { key?: string; fields?: { issuetype?: { name?: string } } }
+      outwardIssue?: { key?: string; fields?: { issuetype?: { name?: string } } }
+    }>
   }
+}
+
+const FIELDS = 'summary,description,status,issuetype,parent,priority,labels,assignee,reporter,duedate,resolutiondate,updated,components,fixVersions,issuelinks'
+
+function linkedOthers(issue: Issue): Array<{ key: string; typeName: string }> {
+  const out: Array<{ key: string; typeName: string }> = []
+  for (const link of issue.fields?.issuelinks ?? []) {
+    const other = link.inwardIssue ?? link.outwardIssue
+    if (other?.key) out.push({ key: other.key, typeName: other.fields?.issuetype?.name ?? '' })
+  }
+  return out
+}
+
+function isFeatType(typeName: string, key: string): boolean {
+  return typeName === 'Feature' || typeName === 'Story' || key.startsWith('FEAT-')
 }
 
 const EPIC_LINK = 'customfield_10361'
@@ -35,7 +55,7 @@ const CAP = 400
 function levelOf(issue: Issue): 'feat' | 'task' | 'bug' | 'subtask' | null {
   const name = issue.fields?.issuetype?.name ?? ''
   if (issue.fields?.issuetype?.subtask || name === 'Sub-task') return 'subtask'
-  if (name === 'Story') return 'feat'
+  if (name === 'Story' || name === 'Feature') return 'feat'
   if (name === 'Bug') return 'bug'
   if (name === 'Task') return 'task'
   return null
@@ -60,7 +80,7 @@ async function searchAll(jql: string): Promise<Issue[]> {
     const page = await request<{ issues?: Issue[]; total?: number }>('/search', {
       query: {
         jql, startAt, maxResults: PAGE,
-        fields: 'summary,description,status,issuetype,parent,priority,labels,assignee,reporter,duedate,resolutiondate,updated,components,fixVersions',
+        fields: FIELDS,
       },
     })
     const issues = page.issues ?? []
@@ -70,6 +90,40 @@ async function searchAll(jql: string): Promise<Issue[]> {
     if (!issues.length || startAt >= total) break
   }
   return out
+}
+
+/** Feats first, then each feat's tasks, then tasks that sit directly on the epic. */
+function relayout(sheetId: number) {
+  const rows = all<{ id: number; parent_row_id: number | null; level: string; issue_key: string | null }>(
+    'SELECT id, parent_row_id, level, issue_key FROM row WHERE sheet_id=? AND deleted_at IS NULL', sheetId,
+  )
+  const rank: Record<string, number> = { epic: 0, feat: 1, task: 2, bug: 3, subtask: 4 }
+  const kids = new Map<number, typeof rows>()
+  for (const r of rows) {
+    if (r.parent_row_id == null) continue
+    const list = kids.get(r.parent_row_id) ?? []
+    list.push(r)
+    kids.set(r.parent_row_id, list)
+  }
+  for (const list of kids.values()) {
+    list.sort((a, b) => (rank[a.level] ?? 9) - (rank[b.level] ?? 9) || (a.issue_key ?? '').localeCompare(b.issue_key ?? ''))
+  }
+  const ids = new Set(rows.map((r) => r.id))
+  const roots = rows.filter((r) => r.parent_row_id == null || !ids.has(r.parent_row_id))
+  roots.sort((a, b) => (rank[a.level] ?? 9) - (rank[b.level] ?? 9) || (a.issue_key ?? '').localeCompare(b.issue_key ?? ''))
+  let pos = 0
+  const walk = (id: number) => {
+    for (const c of kids.get(id) ?? []) {
+      pos++
+      run('UPDATE row SET position=? WHERE id=?', pos, c.id)
+      walk(c.id)
+    }
+  }
+  for (const r of roots) {
+    pos++
+    run('UPDATE row SET position=? WHERE id=?', pos, r.id)
+    walk(r.id)
+  }
 }
 
 export async function pullEpicTree(epicRowId: number): Promise<{
@@ -90,8 +144,47 @@ export async function pullEpicTree(epicRowId: number): Promise<{
     throw Object.assign(new Error('This epic has no Jira key to pull from'), { statusCode: 409 })
   }
 
+  const epicIssue = await request<Issue>(`/issue/${encodeURIComponent(key)}`, { query: { fields: 'issuelinks' } })
+  const featKeyList = [...new Set(linkedOthers(epicIssue).filter((o) => isFeatType(o.typeName, o.key)).map((o) => o.key))]
+  const featIssues: Issue[] = []
+  for (let i = 0; i < featKeyList.length; i += 40) {
+    const batch = featKeyList.slice(i, i + 40)
+    featIssues.push(...await searchAll(`key in (${batch.join(',')}) ORDER BY key ASC`))
+  }
+  if (featIssues.some((f) => f.fields?.issuelinks == null)) {
+    for (let i = 0; i < featIssues.length; i++) {
+      if (featIssues[i]!.fields?.issuelinks != null) continue
+      featIssues[i] = await request<Issue>(`/issue/${encodeURIComponent(featIssues[i]!.key)}`, { query: { fields: FIELDS } })
+    }
+  }
+  const taskToFeat = new Map<string, string>()
+  for (const feat of featIssues) {
+    for (const other of linkedOthers(feat)) {
+      if (!taskToFeat.has(other.key)) taskToFeat.set(other.key, feat.key)
+    }
+  }
+
   const linked = await searchAll(`cf[${EPIC_LINK.slice('customfield_'.length)}] = ${key} ORDER BY key ASC`)
-  const parents = linked.filter((i) => {
+  const have = new Set<string>([...featIssues.map((i) => i.key), ...linked.map((i) => i.key)])
+  const extraKeys = new Set<string>()
+  for (const other of linkedOthers(epicIssue)) {
+    if ((other.typeName === 'Task' || other.typeName === 'Bug') && !have.has(other.key)) extraKeys.add(other.key)
+  }
+  for (const feat of featIssues) {
+    for (const other of linkedOthers(feat)) {
+      if ((other.typeName === 'Task' || other.typeName === 'Bug' || other.typeName === 'Story') && !have.has(other.key)) extraKeys.add(other.key)
+    }
+  }
+  const extras: Issue[] = []
+  const extraList = [...extraKeys]
+  for (let i = 0; i < extraList.length; i += 40) {
+    const batch = extraList.slice(i, i + 40)
+    extras.push(...await searchAll(`key in (${batch.join(',')}) ORDER BY key ASC`))
+  }
+
+  const byKey = new Map<string, Issue>()
+  for (const issue of [...featIssues, ...linked, ...extras]) byKey.set(issue.key, issue)
+  const parents = [...byKey.values()].filter((i) => {
     const level = levelOf(i)
     return level === 'feat' || level === 'task' || level === 'bug'
   })
@@ -101,6 +194,15 @@ export async function pullEpicTree(epicRowId: number): Promise<{
     const batch = parentKeys.slice(i, i + 40)
     const found = await searchAll(`parent in (${batch.join(',')}) AND issuetype = "Sub-task" ORDER BY key ASC`)
     subs.push(...found)
+  }
+
+  const featKeySet = new Set(featIssues.map((f) => f.key))
+  const featOf = (issue: Issue): string | null => {
+    for (const other of linkedOthers(issue)) {
+      if (featKeySet.has(other.key)) return other.key
+    }
+    const via = taskToFeat.get(issue.key)
+    return via && featKeySet.has(via) ? via : null
   }
 
   const ordered = [
@@ -124,11 +226,10 @@ export async function pullEpicTree(epicRowId: number): Promise<{
     for (const issue of ordered) {
       const level = levelOf(issue)
       if (!level) continue
-      const parentKey = issue.fields?.parent?.key
+      const linkedParent = level === 'subtask' ? issue.fields?.parent?.key : level === 'feat' ? key : featOf(issue)
+      const parentKey = linkedParent || (level === 'task' || level === 'bug' ? key : null)
       let parentId = parentKey ? keyToId.get(parentKey) ?? null : null
-      if (level === 'feat') parentId = epic.id
-      else if ((level === 'task' || level === 'bug') && !parentId) parentId = epic.id
-      else if (level === 'subtask' && !parentId) continue
+      if (!parentId && (level === 'task' || level === 'bug')) parentId = epic.id
       if (!parentId) continue
 
       const summary = (issue.fields?.summary ?? '').trim() || issue.key
@@ -142,12 +243,17 @@ export async function pullEpicTree(epicRowId: number): Promise<{
       )
       let rowId: number
       if (existing) {
+        run('UPDATE row SET level=?, parent_row_id=? WHERE id=?', level, parentId, existing.id)
+        if (level !== 'feat') {
+          const bar = get<{ bar_color: string | null }>('SELECT bar_color FROM row WHERE id=?', parentId)?.bar_color ?? null
+          if (bar) run('UPDATE row SET bar_color=? WHERE id=?', bar, existing.id)
+        }
         if (existing.sync_state === 'synced') {
           run(
-            `UPDATE row SET level=?, summary=?, description=?, stage=?, status_name=?, status_category=?,
+            `UPDATE row SET summary=?, description=?, stage=?, status_name=?, status_category=?,
                remote_updated_at=?, updated_at=?
              WHERE id=?`,
-            level, summary, description, stage, statusName, cat,
+            summary, description, stage, statusName, cat,
             Number.isFinite(remoteAt) ? remoteAt : null, now(), existing.id,
           )
           applyJiraDates(existing.id, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, statusName)
@@ -177,13 +283,14 @@ export async function pullEpicTree(epicRowId: number): Promise<{
         rowId = get<{ id: number }>('SELECT id FROM row ORDER BY id DESC LIMIT 1')!.id
         mirrorFields(rowId, wb, issue)
         created++
-        if (level === 'feat') feats++
-        else if (level === 'bug') bugs++
-        else if (level === 'task') tasks++
-        else subtasks++
       }
+      if (level === 'feat') feats++
+      else if (level === 'bug') bugs++
+      else if (level === 'task') tasks++
+      else subtasks++
       keyToId.set(issue.key, rowId)
     }
+    relayout(epic.sheet_id)
     run('UPDATE row SET serial=NULL WHERE sheet_id=?', epic.sheet_id)
     const rows = all<{ id: number }>(
       'SELECT id FROM row WHERE sheet_id=? AND deleted_at IS NULL ORDER BY position, id', epic.sheet_id,

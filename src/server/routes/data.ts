@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { existsSync, writeFileSync } from 'node:fs'
 import { all, get, run, tx, now } from '../db/index.ts'
-import { recompute, previewShift, loadCalendar, workingDaysInclusive, parse as parseIso } from '../schedule.ts'
+import { recompute, previewShift, loadCalendar, workingDaysInclusive, hoursPerDaySetting, parse as parseIso } from '../schedule.ts'
 import { isDemo } from './demo.ts'
 import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
 import { requiredFor } from './mutate.ts'
@@ -374,6 +374,7 @@ export function registerData(app: FastifyInstance) {
       // The UI builds its "+ Add …" menus from this, so the rules live in one place.
       allowedChildren: { epic: ['feat'], feat: ['task', 'subtask'], task: ['subtask'], subtask: [] },
       requiredFields: Object.fromEntries(['epic', 'feat', 'task', 'subtask'].map((l) => [l, requiredFor(l)])),
+      hoursPerDay: hoursPerDaySetting(),
       people: all('SELECT username, display_name, color_idx FROM app_user ORDER BY color_idx'),
       kpis: all('SELECT id, key, label, color FROM kpi_option WHERE active=1 ORDER BY position'),
       labels: all('SELECT id, name, color, is_system FROM label_catalog WHERE active=1 ORDER BY position'),

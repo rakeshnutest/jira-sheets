@@ -36,10 +36,12 @@ Rows:
 - **📌 Pin** — on every card/row; pinned items float and populate the Pinned board.
 - **Dates** — Start and End are editable; editing End recalculates Duration
   (inclusive working days: Mon + 5d = Fri). Weekends and admin holidays are
-  skipped automatically. Duration also takes **hours**: type `12h` in the
-  Dates dialog — it spans the calendar at the working-day length set in
-  Admin → Calendar (default 8h/day, so 12h covers 2 days) and the grid chip
-  shows `12h`.
+  skipped automatically. Duration takes **every form**: `5` or `5d`
+  (working days), `12h` (hours), `3ed` (elapsed days — weekends count), and
+  combined `1d4h` — in the Dates dialog and when creating a row. Hours span
+  the calendar at the working-day length set in Admin → Calendar (default
+  8h/day, so 12h covers 2 days; `1d4h` folds to 12h) and the grid chip shows
+  the unit.
 - **Predecessors** — Smartsheet-style: type the predecessor's serial number
   (e.g. `3`, `3SS+2d`). The picker groups candidates: same FEAT, same EPIC,
   other epics. Implicit relationship is finish-to-start on the predecessor's

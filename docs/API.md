@@ -121,7 +121,7 @@ marks the predecessor that actually sets the date when there are several
 ## Rows
 
 ### `POST /api/rows`
-Body `{ sheetId, level, parentRowId, summary, description?, duration?, afterRowId?, fields? }`.
+Body `{ sheetId, level, parentRowId, summary, description?, duration?, durationUnit: d|ed|h?, afterRowId?, fields? }`.
 `fields` is a `{ key: value }` map of creation-time column values
 (`{"priority":"High","owner":{"name":"asharma"}}`) — **fields marked required
 for this level must be present or the save is refused with 400

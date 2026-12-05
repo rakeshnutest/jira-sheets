@@ -2561,7 +2561,11 @@ day; 0h is a milestone; any positive hours span at least one day; hour
 spans skip weekends/holidays like any working-day span. Dates stay
 day-granular — hours refine the estimate, not the calendar. Changing the
 working-day length recomputes immediately. Editing a row's END date
-returns it to day units (that is what the dates say). Engine:
+returns it to day units (that is what the dates say). Entry accepts every
+form — `5`, `5d`, `3ed` (elapsed days), `12h`, and combined `1d4h` (folded
+into hours at the working-day length; the bootstrap payload carries
+`hoursPerDay` so the client can fold) — in both the Dates dialog and row
+creation (`POST /api/rows` takes `durationUnit` too). Engine:
 `durationDays`/`hoursPerDaySetting` in schedule.ts; `DurUnit = d | ed | h`.
 
 ---

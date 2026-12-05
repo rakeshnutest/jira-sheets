@@ -166,7 +166,7 @@ export function registerMutate(app: FastifyInstance) {
 
   /* ---------------- rows ---------------- */
 
-  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; duration?: number | null; afterRowId?: number; fields?: Record<string, unknown> } }>(
+  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; duration?: number | null; durationUnit?: string; afterRowId?: number; fields?: Record<string, unknown> } }>(
     '/api/rows',
     async (req, reply) => {
       const { sheetId, level } = req.body ?? {}
@@ -204,6 +204,10 @@ export function registerMutate(app: FastifyInstance) {
             missing,
           },
         })
+      }
+      const durUnit = req.body?.durationUnit ?? 'd'
+      if (!['d', 'ed', 'h'].includes(durUnit)) {
+        return reply.code(400).send({ error: { code: 'bad_unit', message: 'durationUnit must be d, ed or h' } })
       }
       const unknownKeys = Object.keys(provided).filter((k) => !fieldId(workbookOf(sheetId), k))
       if (unknownKeys.length) {
@@ -253,13 +257,14 @@ export function registerMutate(app: FastifyInstance) {
           `INSERT INTO row (sheet_id,level,parent_row_id,position,summary,description,stage,status_name,
              status_category,duration,duration_unit,schedule_mode,constraint_kind,constraint_date,
              computed_start,bar_color,sync_state,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,'to_start','to start','new',?,'d','auto',?,?,?,?,'local',?,?)`,
+           VALUES (?,?,?,?,?,?,'to_start','to start','new',?,?,'auto',?,?,?,?,'local',?,?)`,
           sheetId, level, parentRowId, position,
           (req.body?.summary ?? '').trim() || `New ${level}`,
           (req.body?.description ?? '').trim() || null,
           // EPIC and FEAT spans are derived from their children, so they carry
           // no duration of their own (§7.8 step 5).
           duration,
+          durUnit,
           anchor ? 'snet' : 'asap', anchor, anchor,
           barColor, now(), now(),
         )

@@ -367,3 +367,35 @@ test('month labels: no prefix means nothing is stamped, and clearing the prefix 
   assert.ok(!fresh.labels.some(l => l.startsWith('tmp-')), 'old-prefix stamps cleared when the prefix is removed')
   await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: false, prefix: '' } })
 })
+
+test('row creation accepts every duration unit; bootstrap carries hoursPerDay', async () => {
+  const boot = (await api('/api/app/bootstrap')).json
+  assert.equal(typeof boot.hoursPerDay, 'number', 'bootstrap exposes the working-day length for combined entry')
+
+  const feat = rows.find(r => r.level === 'feat')
+  const mkWith = async (duration, durationUnit, summary) => {
+    const r = await api('/api/rows', {
+      method: 'POST',
+      body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary, duration, ...(durationUnit ? { durationUnit } : {}) },
+    })
+    assert.equal(r.status, 200, `${summary}: ${JSON.stringify(r.json)}`)
+    return r.json.row?.id ?? r.json.id ?? r.json.rowId
+  }
+
+  const hId = await mkWith(16, 'h', 'created in hours')
+  const edId = await mkWith(3, 'ed', 'created in elapsed days')
+  const dId = await mkWith(4, undefined, 'created in default days')
+
+  const fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows
+  const h = fresh.find(r => r.id === hId), ed = fresh.find(r => r.id === edId), d = fresh.find(r => r.id === dId)
+  assert.deepEqual([h.duration, h.durationUnit], [16, 'h'])
+  assert.deepEqual([ed.duration, ed.durationUnit], [3, 'ed'])
+  assert.deepEqual([d.duration, d.durationUnit], [4, 'd'])
+  // 16h at 8h/day = 2 working days from its anchor
+  assert.ok(h.start && h.end, 'hour-task is dated')
+
+  assert.equal((await api('/api/rows', {
+    method: 'POST',
+    body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary: 'bad unit', duration: 2, durationUnit: 'weeks' },
+  })).status, 400, 'unknown unit refused at creation too')
+})

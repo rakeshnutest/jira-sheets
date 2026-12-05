@@ -18,6 +18,25 @@ async function api(path, opts = {}) {
 
 const STAGES = ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done']
 const STAGE_LABEL = { to_start: 'To start', in_progress: 'In progress', done: 'Done', testing_pending: 'Testing pending', testing_done: 'Testing done', automation_done: 'Automation done' }
+
+/**
+ * Duration entry — every form works: "5" or "5d" (working days), "3ed"
+ * (elapsed days), "12h" (hours), and combined "1d4h" / "1d 4h" (folded into
+ * hours at the admin working-day length). Returns {value, unit} or null.
+ */
+function parseDuration(text) {
+  const t = String(text ?? '').trim().toLowerCase()
+  if (!t) return null
+  let m = t.match(/^(\d+(?:\.\d+)?)\s*d\s*(\d+(?:\.\d+)?)\s*h$/)   // 1d4h
+  if (m) {
+    const hpd = S.boot?.hoursPerDay ?? 8
+    return { value: Number(m[1]) * hpd + Number(m[2]), unit: 'h' }
+  }
+  m = t.match(/^(\d+(?:\.\d+)?)\s*(h|ed|d)?$/)
+  if (!m) return null
+  return { value: Number(m[1]), unit: m[2] === 'h' ? 'h' : m[2] === 'ed' ? 'ed' : 'd' }
+}
+const durText = (value, unit) => value == null ? '—' : `${value}${unit === 'h' ? 'h' : unit === 'ed' ? 'ed' : 'd'}`
 const STAGE_ICON = { to_start: '○', in_progress: '◐', done: '✔', testing_pending: '⧗', testing_done: '⧗✔', automation_done: '⚙✔' }
 const PRIORITIES = ['Highest', 'High', 'Medium', 'Low', 'Lowest']
 const PRI_ICON = { Highest: '⇑', High: '↑', Medium: '≡', Low: '↓', Lowest: '⇓' }
@@ -703,7 +722,7 @@ function rowTr(r, rows, custom = []) {
   pd.append(pb); tr.append(pd)
 
   const du = el('td', 'dur')
-  const db = el('button', 'chip' + (r.duration != null ? '' : ' blank'), r.duration != null ? `${r.duration}${r.durationUnit === 'ed' ? 'ed' : r.durationUnit === 'h' ? 'h' : 'd'}` : '—')
+  const db = el('button', 'chip' + (r.duration != null ? '' : ' blank'), durText(r.duration, r.durationUnit))
   db.title = 'Edit duration and start'; db.onclick = () => scheduleModal(r); du.append(db); tr.append(du)
 
   const startTd = el('td', 'mono')
@@ -1272,8 +1291,9 @@ async function addRow(level, parentRowId) {
     m.append(el('label', null, 'Summary'), sm)
     const de = el('textarea'); de.placeholder = 'Jira wiki markup — h3. Goal, bullet lists, {{code}}…'
     m.append(el('label', null, 'Description'), de)
-    const dur = el('input'); dur.type = 'number'; dur.min = '0'; dur.value = '5'
-    if (!derived) m.append(el('label', null, 'Duration in working days (0 = milestone)'), dur)
+    const dur = el('input'); dur.type = 'text'; dur.inputMode = 'decimal'; dur.value = '5'
+    dur.placeholder = 'e.g. 5, 12h, 3ed, 1d4h'
+    if (!derived) m.append(el('label', null, 'Duration — days, hours (12h), elapsed days (3ed) or combined (1d4h); 0 = milestone'), dur)
     else m.append(el('div', 'note warn', `A ${level.toUpperCase()}'s dates are derived from the work beneath it, so it has no duration of its own.`))
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Cancel'); c.onclick = close
@@ -1281,12 +1301,15 @@ async function addRow(level, parentRowId) {
     y.onclick = async () => {
       if (!sm.value.trim()) return toast('Give it a summary.', 'err')
       close()
+      const d = derived ? null : parseDuration(dur.value)
+      if (!derived && dur.value.trim() !== '' && !d) return toast('Duration: use 5, 5d, 12h, 3ed or 1d4h.', 'err')
       await guard(() => api('/api/rows', {
         method: 'POST',
         body: {
           sheetId: S.sheetId, level, parentRowId,
           summary: sm.value, description: de.value,
-          duration: derived ? null : (dur.value === '' ? null : Number(dur.value)),
+          duration: derived || dur.value.trim() === '' ? null : d.value,
+          ...(d ? { durationUnit: d.unit } : {}),
         },
       }), `${level.toUpperCase()} added`)
       await refresh()
@@ -1349,13 +1372,9 @@ function scheduleModal(r, focus) {
 
     const st = el('input'); st.type = 'date'; st.value = r.start ?? ''
     const du = el('input'); du.type = 'text'; du.inputMode = 'decimal'
-    du.value = r.duration != null ? `${r.duration}${r.durationUnit === 'h' ? 'h' : ''}` : ''
-    du.placeholder = 'e.g. 5 or 12h'
-    // "12h" = twelve hours (admin sets the working-day length); plain number = working days
-    const parseDur = () => {
-      const m = du.value.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(h?)$/)
-      return m ? { value: Number(m[1]), unit: m[2] === 'h' ? 'h' : 'd' } : null
-    }
+    du.value = r.duration != null ? `${r.duration}${r.durationUnit === 'h' ? 'h' : r.durationUnit === 'ed' ? 'ed' : ''}` : ''
+    du.placeholder = 'e.g. 5, 5d, 12h, 1d4h'
+    const parseDur = () => parseDuration(du.value)
     const en = el('input'); en.type = 'date'; en.value = r.end ?? ''
 
     const grid = el('div', 'inline')
@@ -1367,7 +1386,7 @@ function scheduleModal(r, focus) {
     }
     grid.append(
       wrap('Start', st, 'start-no-earlier-than'),
-      wrap('Duration', du, 'working days, or hours with an h — 0 = milestone'),
+      wrap('Duration', du, '5 = days · 12h = hours · 3ed = elapsed days · 1d4h = combined — 0 = milestone'),
       wrap('End', en, 'inclusive'),
     )
     m.append(grid)
@@ -1412,9 +1431,11 @@ function scheduleModal(r, focus) {
           en.value = addWD(st.value, d.value)
           note.className = 'note warn'
           note.textContent = 'End recalculated from start + duration (holidays applied on apply).'
-        } else if (st.value && d && d.unit === 'h') {
+        } else if (st.value && d && d.unit !== 'd') {
           note.className = 'note warn'
-          note.textContent = `${d.value}h — the end lands when you apply, using the admin working-day length.`
+          note.textContent = d.unit === 'h'
+            ? `${d.value}h — the end lands when you apply, using the admin working-day length.`
+            : `${d.value} elapsed days — weekends count; the end lands when you apply.`
         }
       }
     }

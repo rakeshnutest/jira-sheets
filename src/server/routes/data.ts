@@ -7,6 +7,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute, previewShift, loadCalendar, workingDaysInclusive, hoursPerDaySetting, parse as parseIso } from '../schedule.ts'
 import { isDemo } from './demo.ts'
 import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
+import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
 import { requiredFor } from './mutate.ts'
 import { MAPPING, MAPPING_BY_LEVEL } from '../../../config/jira.mapping.ts'
 
@@ -316,10 +317,70 @@ function hydrate(r: RowRec) {
   }
 }
 
-const sheetRows = (sheetId: number) => {
+export const sheetRows = (sheetId: number) => {
   const wbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', sheetId)?.workbook_id ?? 0
   return withHydrateCtx(wbId, () =>
     all<RowRec>('SELECT * FROM row WHERE sheet_id=? AND deleted_at IS NULL ORDER BY position', sheetId).map(hydrate))
+}
+
+/** The local diff as ordered Jira calls. Shared by GET /api/push/payloads and the live apply engine. */
+export function gatherPushOps(filter: { rowId?: number | null; sheetId?: number | null } = {}): {
+  ops: JiraOp[]
+  skipped: SkipReport[]
+  groups: Array<{ group: string; rowId: number; key: string | null; summary: string; calls: number }>
+} {
+  const wb = get<{ id: number; jira_project_key: string }>(
+    'SELECT id, jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+  )
+  if (!wb) return { ops: [], skipped: [], groups: [] }
+  const rowFilter = filter.rowId || null
+  const sheetFilter = filter.sheetId || null
+  const sheets = all<{ id: number; name: string; epic_issue_key: string | null }>(
+    sheetFilter
+      ? 'SELECT id,name,epic_issue_key FROM sheet WHERE id=?'
+      : 'SELECT id,name,epic_issue_key FROM sheet WHERE archived_at IS NULL ORDER BY position',
+    ...(sheetFilter ? [sheetFilter] : []),
+  )
+  const TYPE: Record<string, string> = {
+    epic: '__TODO_ISSUETYPE_EPIC__', feat: '__TODO_ISSUETYPE_FEAT__',
+    task: '__TODO_ISSUETYPE_TASK__', subtask: '__TODO_ISSUETYPE_SUBTASK__',
+  }
+  const ops: JiraOp[] = []
+  const skipped: SkipReport[] = []
+  withHydrateCtx(wb.id, () => {
+    for (const sh of sheets) {
+      for (const r of sheetRows(sh.id)) {
+        if (rowFilter && r.id !== rowFilter) continue
+        const pending = all<{ body: string }>(
+          "SELECT body FROM comment WHERE row_id=? AND post_state='pending'", r.id,
+        ).map((c) => c.body)
+        const compiled = compileRow({
+          projectKey: wb.jira_project_key,
+          epicKey: sh.epic_issue_key,
+          row: {
+            id: r.id, level: r.level, issueKey: r.issueKey, summary: r.summary,
+            description: r.description, stage: r.stage, start: r.start, end: r.end,
+            labels: r.labels, dirty: r.dirty, dirtyFields: r.dirtyFields, values: r.values,
+            predecessors: r.predecessors.map((p) => ({ issueKey: p.issueKey, serial: p.serial, type: p.type, lag: p.lag })),
+          },
+          pendingComments: pending,
+          mapping: MAPPING,
+          issueTypeIds: TYPE,
+          epicNameField: '__TODO_CF_EPIC_NAME__',
+          epicLinkField: '__TODO_CF_EPIC_LINK__',
+        })
+        ops.push(...compiled.ops)
+        skipped.push(...compiled.skipped)
+      }
+    }
+  })
+  const groups: Array<{ group: string; rowId: number; key: string | null; summary: string; calls: number }> = []
+  for (const o of ops) {
+    const g = groups.find((x) => x.group === o.group)
+    if (g) g.calls++
+    else groups.push({ group: o.group, rowId: o.rowId, key: o.key, summary: o.summary, calls: 1 })
+  }
+  return { ops, skipped, groups }
 }
 
 export function registerData(app: FastifyInstance) {
@@ -952,57 +1013,12 @@ export function registerData(app: FastifyInstance) {
   app.get<{ Querystring: { rowId?: string; sheetId?: string; save?: string } }>(
     '/api/push/payloads',
     async (req, reply) => {
-      const wb = get<{ id: number; jira_project_key: string }>(
-        'SELECT id, jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
-      )
+      const wb = get('SELECT 1 FROM workbook LIMIT 1')
       if (!wb) return reply.code(404).send({ error: { code: 'no_workbook', message: 'No workbook' } })
-      const rowFilter = Number(req.query.rowId ?? 0) || null
-      const sheetFilter = Number(req.query.sheetId ?? 0) || null
-      const sheets = all<{ id: number; name: string; epic_issue_key: string | null }>(
-        sheetFilter ? 'SELECT id,name,epic_issue_key FROM sheet WHERE id=?' : 'SELECT id,name,epic_issue_key FROM sheet WHERE archived_at IS NULL ORDER BY position',
-        ...(sheetFilter ? [sheetFilter] : []),
-      )
-      const TYPE: Record<string, string> = {
-        epic: '__TODO_ISSUETYPE_EPIC__', feat: '__TODO_ISSUETYPE_FEAT__',
-        task: '__TODO_ISSUETYPE_TASK__', subtask: '__TODO_ISSUETYPE_SUBTASK__',
-      }
-      const ops: JiraOp[] = []
-      const skipped: SkipReport[] = []
-      withHydrateCtx(wb.id, () => {
-      for (const sh of sheets) {
-        for (const r of sheetRows(sh.id)) {
-          if (rowFilter && r.id !== rowFilter) continue
-          const pending = all<{ body: string }>(
-            "SELECT body FROM comment WHERE row_id=? AND post_state='pending'", r.id,
-          ).map((c) => c.body)
-          const compiled = compileRow({
-            projectKey: wb.jira_project_key,
-            epicKey: sh.epic_issue_key,
-            row: {
-              id: r.id, level: r.level, issueKey: r.issueKey, summary: r.summary,
-              description: r.description, stage: r.stage, start: r.start, end: r.end,
-              labels: r.labels, dirty: r.dirty, dirtyFields: r.dirtyFields, values: r.values,
-              predecessors: r.predecessors.map((p) => ({ issueKey: p.issueKey, serial: p.serial, type: p.type, lag: p.lag })),
-            },
-            pendingComments: pending,
-            mapping: MAPPING,
-            issueTypeIds: TYPE,
-            epicNameField: '__TODO_CF_EPIC_NAME__',
-            epicLinkField: '__TODO_CF_EPIC_LINK__',
-          })
-          ops.push(...compiled.ops)
-          skipped.push(...compiled.skipped)
-        }
-      }
+      const { ops, skipped, groups } = gatherPushOps({
+        rowId: Number(req.query.rowId ?? 0) || null,
+        sheetId: Number(req.query.sheetId ?? 0) || null,
       })
-      // One group per Chia row: creating a task that carries a link is two
-      // calls (create, then comment) — the group + seq make the order explicit.
-      const groups: Array<{ group: string; rowId: number; key: string | null; summary: string; calls: number }> = []
-      for (const o of ops) {
-        const g = groups.find((x) => x.group === o.group)
-        if (g) g.calls++
-        else groups.push({ group: o.group, rowId: o.rowId, key: o.key, summary: o.summary, calls: 1 })
-      }
       const doc = {
         generatedAt: new Date().toISOString(),
         note: 'Replay against Jira DC REST v2, group by group, seq order inside a group. One Chia change can be several Jira calls. __TODO_*__ values come from config/jira.instance.ts (`npm run jira:doctor -- --write`); WHERE each Chia field lands is config/jira.mapping.ts (GET /api/push/mapping).',
@@ -1258,7 +1274,7 @@ ${data.map((d) => `<tr${d['Level'] === 'EPIC' ? ' class="epic"' : ''}>${cols.map
   )
 
   /** Demo mode refuses pushes, so demo state can't look like it reached Jira. */
-  app.post('/api/push', async (_req, reply) => {
+  app.post<{ Body: { rowId?: number; sheetId?: number } }>('/api/push', async (req, reply) => {
     if (isDemo()) {
       return reply.code(409).send({
         error: {
@@ -1267,6 +1283,32 @@ ${data.map((d) => `<tr${d['Level'] === 'EPIC' ? ' class="epic"' : ''}>${cols.map
         },
       })
     }
-    return reply.code(501).send({ error: { code: 'not_implemented', message: 'Push lands in M4 — see docs/SPEC.md §6.6' } })
+    if (!jiraReady()) {
+      return reply.code(501).send({ error: { code: 'not_implemented', message: 'Push lands in M4 — see docs/SPEC.md §6.6' } })
+    }
+    const { ops } = gatherPushOps({ rowId: req.body?.rowId ?? null, sheetId: req.body?.sheetId ?? null })
+    const result = await applyOps(ops)
+    return { ...result, live: true }
+  })
+
+  app.post<{ Body: { rowId?: number; sheetId?: number } }>('/api/pull', async (req, reply) => {
+    if (isDemo()) {
+      return {
+        ok: true, pulled: 0, demo: true,
+        note: 'Demo mode: there is no Jira instance to pull from. When connected, this refreshes stages, dates, comments and labels from Jira — never overwriting your unpushed edits (§10.2).',
+      }
+    }
+    if (!jiraReady()) {
+      return reply.code(501).send({ error: { code: 'not_configured', message: 'Jira is not connected and verified.' } })
+    }
+    const ids = all<{ id: number }>(
+      req.body?.rowId
+        ? 'SELECT id FROM row WHERE id=? AND issue_key IS NOT NULL AND deleted_at IS NULL'
+        : req.body?.sheetId
+          ? 'SELECT id FROM row WHERE sheet_id=? AND issue_key IS NOT NULL AND deleted_at IS NULL'
+          : 'SELECT id FROM row WHERE issue_key IS NOT NULL AND deleted_at IS NULL',
+      ...(req.body?.rowId ? [req.body.rowId] : req.body?.sheetId ? [req.body.sheetId] : []),
+    ).map((r) => r.id)
+    return { ok: true, live: true, ...(await pullIssues(ids)) }
   })
 }

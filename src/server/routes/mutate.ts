@@ -8,6 +8,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute } from '../schedule.ts'
 import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
+import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
 import { requiredFieldsFor } from '../jira/compile.ts'
 import { MAPPING } from '../../../config/jira.mapping.ts'
@@ -782,7 +783,13 @@ export function registerMutate(app: FastifyInstance) {
       ...where.args,
     )
     if (!demo) {
-      return { ok: false, pending: rows.length, note: 'The Jira write path lands in M4. Nothing was sent.' }
+      if (!jiraReady()) {
+        return { ok: false, pending: rows.length, note: 'The Jira write path lands in M4. Nothing was sent.' }
+      }
+      const { gatherPushOps } = await import('./data.ts')
+      const { ops } = gatherPushOps({ rowId: req.body?.rowId ?? null, sheetId: req.body?.sheetId ?? null })
+      const result = await applyOps(ops)
+      return { ...result, live: true, pending: 0 }
     }
     let created = 0, updated = 0
     tx(() => {
@@ -809,7 +816,15 @@ export function registerMutate(app: FastifyInstance) {
         note: 'Demo mode: there is no Jira instance to pull from. When connected, this refreshes stages, dates, comments and labels from Jira — never overwriting your unpushed edits (§10.2).',
       }
     }
-    void req
-    return { ok: false, pulled: 0, note: 'The Jira pull path lands in M12 (§10.2). Nothing was fetched.' }
+    if (!jiraReady()) {
+      return { ok: false, pulled: 0, note: 'The Jira pull path lands in M12 (§10.2). Nothing was fetched.' }
+    }
+    const ids = all<{ id: number }>(
+      req.body?.sheetId
+        ? 'SELECT id FROM row WHERE sheet_id=? AND issue_key IS NOT NULL AND deleted_at IS NULL'
+        : 'SELECT id FROM row WHERE issue_key IS NOT NULL AND deleted_at IS NULL',
+      ...(req.body?.sheetId ? [req.body.sheetId] : []),
+    ).map((r) => r.id)
+    return { ok: true, live: true, ...(await pullIssues(ids)) }
   })
 }

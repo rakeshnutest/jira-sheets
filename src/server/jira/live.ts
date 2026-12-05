@@ -10,7 +10,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { status } from './credential.ts'
 import { credsFromDb } from './client.ts'
 import { replayGroups, mergePull, type GroupReport, type Transport } from './apply.ts'
-import { applyJiraDates } from './epictree.ts'
+import { applyJiraDates, jiraEtaField, jiraStartDay } from './epictree.ts'
 import { recompute } from '../schedule.ts'
 import type { JiraOp } from './compile.ts'
 
@@ -152,6 +152,9 @@ type Issue = {
     status?: { name?: string }
     duedate?: string | null
     resolutiondate?: string | null
+    customfield_43377?: string | null
+    customfield_15564?: string | null
+    customfield_32461?: string | null
     comment?: { comments?: Array<{ id: string; body: string; created: string; author?: { name?: string; displayName?: string } }> }
   }
 }
@@ -176,7 +179,7 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
     ).map((d) => d.key)
     const res = await transport({
       method: 'GET',
-      path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}?fields=summary,description,labels,status,duedate,resolutiondate,updated,comment`,
+      path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}?fields=summary,description,labels,status,duedate,resolutiondate,customfield_43377,customfield_15564,customfield_32461,updated,comment`,
     })
     if (res.status < 200 || res.status >= 300) {
       errors.push({ rowId, error: `Jira GET ${row.issue_key} → ${res.status}` })
@@ -217,7 +220,14 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
         run('UPDATE row SET stage=?, status_name=?, status_category=?, updated_at=? WHERE id=?',
           merged.stage, remoteStatus || merged.stage.replace(/_/g, ' '), cat, now(), rowId)
       }
-      applyJiraDates(rowId, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, issue.fields?.status?.name ?? null)
+      applyJiraDates(
+        rowId,
+        issue.fields?.duedate ?? null,
+        issue.fields?.resolutiondate ?? null,
+        issue.fields?.status?.name ?? null,
+        jiraStartDay(issue.fields),
+        jiraEtaField(issue.fields),
+      )
       if (merged.labels) {
         for (const name of merged.labels) {
           run('INSERT INTO row_label (row_id, name) VALUES (?,?) ON CONFLICT(row_id, name) DO NOTHING', rowId, name)

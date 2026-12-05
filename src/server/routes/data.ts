@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { existsSync, writeFileSync } from 'node:fs'
 import { all, get, run, tx, now } from '../db/index.ts'
-import { recompute, previewShift, loadCalendar, workingDaysInclusive, hoursPerDaySetting, parse as parseIso } from '../schedule.ts'
+import { recompute, previewShift, loadCalendar, workingDaysInclusive, hoursPerDaySetting, parse as parseIso, rowEta } from '../schedule.ts'
 import { isDemo } from './demo.ts'
 import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
 import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
@@ -214,8 +214,8 @@ function hydrate(r: RowRec) {
   const rawPreds = rawDeps.map((d) => {
     const p = HC
       ? HC.rowById.get(d.pred_row_id)
-      : get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null }>(
-          'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end FROM row WHERE id=?', d.pred_row_id,
+      : get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null; constraint_kind: string; constraint_date: string | null }>(
+          'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end, constraint_kind, constraint_date FROM row WHERE id=?', d.pred_row_id,
         )
     const code = HC
       ? HC.sheetById.get((p as RowRec | undefined)?.sheet_id ?? 0)?.short_code
@@ -223,14 +223,12 @@ function hydrate(r: RowRec) {
     // Which date this predecessor alone would impose. The engine takes the MAX
     // across all of them, so the one matching that max is the binding
     // constraint — the answer to "why does this start here?".
-    const implied =
-      d.dep_type === 'SS' ? p?.computed_start ?? null
-      : d.dep_type === 'FF' ? p?.computed_end ?? null
-      : p?.computed_end ?? null
+    const predFinish = p ? rowEta(p) : null
+    const implied = d.dep_type === 'SS' ? p?.computed_start ?? null : predFinish
     return {
       id: d.id, rowId: d.pred_row_id, type: d.dep_type, lag: d.lag, crossSheet: !!d.cross_sheet,
       serial: p?.serial ?? null, issueKey: p?.issue_key ?? null, summary: p?.summary ?? '',
-      predStart: p?.computed_start ?? null, predEnd: p?.computed_end ?? null,
+      predStart: p?.computed_start ?? null, predEnd: predFinish,
       implied,
       // §5.7: local serial, or SHEETCODE!serial when the target is in another sheet
       token: d.cross_sheet ? `${code ?? '?'}!${p?.serial ?? '?'}` : String(p?.serial ?? '?'),
@@ -251,25 +249,24 @@ function hydrate(r: RowRec) {
     duration: r.duration, durationUnit: r.duration_unit, scheduleMode: r.schedule_mode,
     constraintKind: r.constraint_kind, constraintDate: r.constraint_date,
     start: r.computed_start, end: r.computed_end,
-    eta: r.schedule_mode === 'manual' && r.constraint_kind === 'fixed' && r.constraint_date
-      ? r.constraint_date
-      : r.computed_end,
+    eta: rowEta(r),
     etaPinned: r.schedule_mode === 'manual' && r.constraint_kind === 'fixed' && !!r.constraint_date,
     slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
     committed: r.committed, spawnTemplate: r.spawn_template_id, barColor: r.bar_color,
     pinned: !!r.pinned,
     ...(() => {
-      // Past its end date and not finished. Unfinished is the operative part —
-      // a completed task with an old end date is simply done.
+      // Late means past the ETA, not the schedule end. Unfinished is the
+      // operative part — a completed task with an old ETA is simply done.
       const t = today()
-      const late = !!r.computed_end && r.computed_end < t && !FINISHED.includes(r.stage ?? '')
-      const dueSoon = !late && !!r.computed_end && !FINISHED.includes(r.stage ?? '')
-        && daysBetween(t, r.computed_end) >= 0 && daysBetween(t, r.computed_end) <= 2
+      const etaDay = rowEta(r)
+      const late = !!etaDay && etaDay < t && !FINISHED.includes(r.stage ?? '')
+      const dueSoon = !late && !!etaDay && !FINISHED.includes(r.stage ?? '')
+        && daysBetween(t, etaDay) >= 0 && daysBetween(t, etaDay) <= 2
       return {
         overdue: late,
-        overdueDays: late && r.computed_end ? daysBetween(r.computed_end, t) : 0,
+        overdueDays: late && etaDay ? daysBetween(etaDay, t) : 0,
         dueSoon,
-        dueInDays: dueSoon && r.computed_end ? daysBetween(t, r.computed_end) : null,
+        dueInDays: dueSoon && etaDay ? daysBetween(t, etaDay) : null,
       }
     })(),
     syncState: r.sync_state, dirty: dirtyFields.length, dirtyFields,
@@ -608,7 +605,8 @@ export function registerData(app: FastifyInstance) {
           if (eta) {
             run(
               `UPDATE row SET schedule_mode='manual', constraint_kind='fixed', constraint_date=?,
-                 computed_start=?, computed_end=?, is_milestone=1,
+                 computed_end=?,
+                 is_milestone=CASE WHEN computed_start IS NOT NULL AND computed_start != ? THEN 0 ELSE 1 END,
                  sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=?
                WHERE id=?`,
               eta, eta, eta, now(), id,
@@ -672,10 +670,15 @@ export function registerData(app: FastifyInstance) {
         else if (unit && req.body?.duration != null) run('UPDATE row SET duration_unit=? WHERE id=?', unit, id)
         if (req.body?.mode) run('UPDATE row SET schedule_mode=? WHERE id=?', req.body.mode, id)
         if (req.body?.start) {
-          run(
-            "UPDATE row SET computed_start=?, constraint_kind='snet', constraint_date=? WHERE id=?",
-            req.body.start, req.body.start, id,
-          )
+          // A pinned ETA lives in constraint_date. A start edit must not replace it.
+          if (r.constraint_kind === 'fixed' && r.constraint_date) {
+            run('UPDATE row SET computed_start=? WHERE id=?', req.body.start, id)
+          } else {
+            run(
+              "UPDATE row SET computed_start=?, constraint_kind='snet', constraint_date=? WHERE id=?",
+              req.body.start, req.body.start, id,
+            )
+          }
         }
       })
       const res = recompute(wb.workbook_id)
@@ -1102,7 +1105,7 @@ export function registerData(app: FastifyInstance) {
           scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
         ),
         criticalCount: rows.filter((r) => r.critical).length,
-        undated: rows.filter((r) => !r.start).length,
+        undated: rows.filter((r) => !r.start && !r.eta).length,
         overdueCount: rows.filter((r) => r.overdue).length,
         committedOnly: req.query.committedOnly === '1',
       }
@@ -1326,6 +1329,7 @@ export function registerData(app: FastifyInstance) {
             'Duration (d)': r.duration ?? '',
             Start: r.start ?? '',
             End: r.end ?? '',
+            ETA: r.eta ?? '',
             Testing: testing,
             Tested: tested,
             Automation: spawnCell('automation'),
@@ -1396,7 +1400,8 @@ export function registerData(app: FastifyInstance) {
           if (d['Level'] === 'EPIC') continue
           const indent = d['Level'] === 'FEAT' ? '' : d['Level'] === 'TASK' ? '  ' : '    '
           const box = d['Stage'] === 'done' || String(d['Stage']).endsWith('done') ? 'x' : ' '
-          lines.push(`${indent}- [${box}] **${d['Key'] || '—'}** ${d['Summary']}  _(${d['Stage']}${d['Main owner'] ? ', ' + d['Main owner'] : ''}${d['Start'] ? `, ${d['Start']}→${d['End']}` : ''}${d['Date missed'] ? ', LATE' : ''})_`)
+          const span = d['Start'] || d['ETA'] ? `, ${d['Start'] || '—'}→${d['ETA'] || d['End'] || '—'}` : ''
+          lines.push(`${indent}- [${box}] **${d['Key'] || '—'}** ${d['Summary']}  _(${d['Stage']}${d['Main owner'] ? ', ' + d['Main owner'] : ''}${span}${d['Date missed'] ? ', LATE' : ''})_`)
         }
         return send(`# Chia export\n${lines.join('\n')}\n`, 'text/markdown; charset=utf-8', 'md')
       }

@@ -28,7 +28,7 @@
   --s-testing_pending-bg:#3a1d00; --s-testing_pending-fg:#f0883e;
   --s-testing_done-bg:#0c2d48; --s-testing_done-fg:#79c0ff;
   --s-automation_done-bg:#2a1a4a; --s-automation_done-fg:#d2a8ff;
-  --blocked-bg:#3c1618; --blocked-fg:#ff7b72;
+  --blocked-bg:#3c1618; --blocked-fg:#ff7b72; --warn-br:#d4a72c;
   --feat-1:#4493f8; --feat-2:#56d364; --feat-3:#d2a8ff; --feat-4:#f0883e;
   --feat-5:#39c5cf; --feat-6:#ff7b72; --feat-7:#e3b341; --feat-8:#b87fff;
   --epic-1:#58a6ff; --epic-2:#3fb950; --epic-3:#bc8cff; --epic-4:#f0883e;
@@ -120,6 +120,8 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .epitem .x{flex:none;height:20px;padding:0 4px;font-size:14px;color:var(--fg-mute)}
 .epitem:hover{background:var(--bg-raise)}
 .epitem.active{background:var(--sel);border-left-color:var(--accent)}
+.epitem.blocked,.epitem.blocked:hover,.epitem.blocked.active{background:var(--blocked-bg);box-shadow:inset 3px 0 0 var(--blocked-br)}
+.epitem.blocked .ename{color:var(--blocked-fg)}
 #rail footer{border-top:1px solid var(--border-soft);padding:5px 0}
 .navbtn{display:flex;gap:9px;align-items:center;width:100%;padding:7px 13px;text-align:left;font-size:12.5px}
 .navbtn:hover{background:var(--bg-raise)}
@@ -406,6 +408,10 @@ td .late,td .soon{margin-left:6px}
 tr.overdue td:first-child{box-shadow:inset 3px 0 0 var(--blocked-br),1px 0 0 var(--border-soft)}
 tr.overdue td.mono{color:var(--blocked-fg)}
 .card.is-late{border-left:3px solid var(--blocked-br)}
+.card.is-missed{box-shadow:inset 0 0 0 2px var(--warn-br)}
+tr.missed td:first-child{box-shadow:inset 3px 0 0 var(--warn-br)}
+td.missed .chip{background:var(--warn-bg);color:var(--warn-fg);border-color:var(--warn-br)}
+.chip.miss{background:var(--warn-bg);color:var(--warn-fg);border-color:var(--warn-br);font-weight:700}
 
 /* ===== hover card ===== */
 .hovercard{position:fixed;z-index:65;max-width:420px;background:var(--bg-raise);

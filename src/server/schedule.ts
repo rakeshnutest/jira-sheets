@@ -153,6 +153,12 @@ type SchedRow = {
 
 type Dep = { succ_row_id: number; pred_row_id: number; dep_type: DepType; lag: number; lag_unit: string }
 
+/** The date successors wait on. A pinned or predecessor-calculated ETA wins over the End column. */
+export function rowEta(r: { constraint_kind: string; constraint_date: string | null; computed_end: string | null }): string | null {
+  if (r.constraint_date && (r.constraint_kind === 'fixed' || r.constraint_kind === 'eta')) return r.constraint_date
+  return r.computed_end
+}
+
 export type ScheduleResult = {
   updated: number
   cycles: number[][]
@@ -239,10 +245,12 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
     // Parents roll up from children unless they carry explicit dates (§7.8 step 5).
     if (isParent && r.duration == null) continue
 
-    if (r.schedule_mode === 'manual' && r.computed_start) {
-      // manual rows are never moved — fixed anchors their successors use
-      const s = parse(r.computed_start)
-      const e = r.computed_end ? parse(r.computed_end) : addWorkingDays(s, r.duration ?? 1, cal, r.duration_unit as DurUnit, hpd)
+    if (r.schedule_mode === 'manual' && (r.computed_start || r.computed_end || r.constraint_date)) {
+      // A pinned ETA is not moved by predecessors. Successors wait on that
+      // ETA, not on the End column.
+      const eta = rowEta(r)
+      const s = parse(r.computed_start || eta || r.computed_end!)
+      const e = parse(eta || r.computed_start!)
       start.set(id, s); end.set(id, e)
       continue
     }
@@ -279,13 +287,13 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
     }
 
     let s: Date
-    if (r.constraint_kind === 'fixed' && r.constraint_date) s = parse(r.constraint_date)
-    else if (r.constraint_kind === 'snet' && r.constraint_date) {
+    // constraint_date is an ETA (pinned or calculated), never a start, except
+    // for an explicit start-no-earlier-than.
+    if (r.constraint_kind === 'snet' && r.constraint_date) {
       const c = parse(r.constraint_date)
       s = earliest && earliest > c ? earliest : c
     } else if (earliest) s = earliest
     else if (r.computed_start) s = parse(r.computed_start)
-    else if (r.constraint_date) s = parse(r.constraint_date)
     else {
       // No predecessors, no constraint, no typed start: don't invent "today".
       errors.push({ rowId: id, error: 'missing_anchor' })
@@ -297,10 +305,20 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
     const dur = r.is_milestone ? 0 : (r.duration ?? 1)
     const e = addWorkingDays(s, dur, cal, r.duration_unit as DurUnit, hpd)
     start.set(id, s); end.set(id, e)
-    run(
-      'UPDATE row SET computed_start=?, computed_end=?, schedule_error=NULL, schedule_rev=schedule_rev+1, updated_at=? WHERE id=?',
-      iso(s), iso(e), now(), id,
-    )
+    const driven = myPreds.length > 0 && earliest != null
+    if (driven) {
+      // The calculated finish is the ETA. The End column stays whatever it was.
+      run(
+        `UPDATE row SET computed_start=?, constraint_kind='eta', constraint_date=?,
+           schedule_error=NULL, schedule_rev=schedule_rev+1, updated_at=? WHERE id=?`,
+        iso(s), iso(e), now(), id,
+      )
+    } else {
+      run(
+        'UPDATE row SET computed_start=?, computed_end=?, schedule_error=NULL, schedule_rev=schedule_rev+1, updated_at=? WHERE id=?',
+        iso(s), iso(e), now(), id,
+      )
+    }
     updated++
   }
 

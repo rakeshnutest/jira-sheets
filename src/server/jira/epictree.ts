@@ -23,6 +23,9 @@ type Issue = {
     reporter?: { name?: string; displayName?: string } | null
     duedate?: string | null
     resolutiondate?: string | null
+    customfield_43377?: string | null
+    customfield_15564?: string | null
+    customfield_32461?: string | null
     updated?: string
     components?: Array<{ name?: string }>
     fixVersions?: Array<{ name?: string }>
@@ -33,7 +36,7 @@ type Issue = {
   }
 }
 
-const FIELDS = 'summary,description,status,issuetype,parent,priority,labels,assignee,reporter,duedate,resolutiondate,updated,components,fixVersions,issuelinks'
+const FIELDS = 'summary,description,status,issuetype,parent,priority,labels,assignee,reporter,duedate,resolutiondate,updated,components,fixVersions,issuelinks,customfield_43377,customfield_15564,customfield_32461'
 
 function linkedOthers(issue: Issue): Array<{ key: string; typeName: string }> {
   const out: Array<{ key: string; typeName: string }> = []
@@ -256,7 +259,7 @@ export async function pullEpicTree(epicRowId: number): Promise<{
             summary, description, stage, statusName, cat,
             Number.isFinite(remoteAt) ? remoteAt : null, now(), existing.id,
           )
-          applyJiraDates(existing.id, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, statusName)
+          applyJiraDates(existing.id, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, statusName, jiraStartDay(issue.fields), jiraEtaField(issue.fields))
           mirrorFields(existing.id, wb, issue)
         }
         rowId = existing.id
@@ -301,21 +304,53 @@ export async function pullEpicTree(epicRowId: number): Promise<{
   return { created, updated, feats, tasks, bugs, subtasks }
 }
 
+function dayOf(v: unknown): string {
+  return (typeof v === 'string' ? v : '').slice(0, 10)
+}
+
+/** Jira "Start date", then "Start Date". Empty when neither is set. */
+export function jiraStartDay(fields: Issue['fields']): string {
+  return dayOf(fields?.customfield_43377) || dayOf(fields?.customfield_15564)
+}
+
+/** The custom ETA field, when Jira has one. Due date and resolution are separate. */
+export function jiraEtaField(fields: Issue['fields']): string {
+  return dayOf(fields?.customfield_32461)
+}
+
 /**
- * A Jira due date (or the resolution day of a finished issue) is the ETA.
- * When Jira has no date, a row that was pinned to an old due date is released
- * so predecessor and duration can schedule it. A row already scheduled that
- * way is left alone.
+ * ETA is the Jira ETA field, then the due date, then the resolution day of a
+ * finished issue. Start is only the Jira start field — it is never copied
+ * from the ETA. When Jira has no date, a row pinned to an old due date is
+ * released so predecessor and duration can schedule it.
  */
-export function applyJiraDates(rowId: number, due: string | null, resolved: string | null, statusName: string | null) {
+export function applyJiraDates(
+  rowId: number,
+  due: string | null,
+  resolved: string | null,
+  statusName: string | null,
+  startDate?: string | null,
+  etaField?: string | null,
+) {
   const stage = stageFromStatus(statusName ?? undefined) ?? 'to_start'
-  const day = (due ?? '').slice(0, 10) || (stage === 'done' ? (resolved ?? '').slice(0, 10) : '')
-  if (day) {
-    run(
-      `UPDATE row SET computed_start=?, computed_end=?, schedule_mode='manual', constraint_kind='fixed',
-         constraint_date=?, is_milestone=1 WHERE id=?`,
-      day, day, day, rowId,
+  const eta = dayOf(etaField) || dayOf(due) || (stage === 'done' ? dayOf(resolved) : '')
+  const startDay = dayOf(startDate)
+  if (eta || startDay) {
+    const cur = get<{ computed_start: string | null; computed_end: string | null }>(
+      'SELECT computed_start, computed_end FROM row WHERE id=?', rowId,
     )
+    const nextEnd = eta || cur?.computed_end || null
+    const nextStart = startDay || cur?.computed_start || null
+    const milestone = nextStart && nextEnd && nextStart === nextEnd ? 1 : 0
+    if (eta) {
+      run(
+        `UPDATE row SET computed_start=?, computed_end=?, schedule_mode='manual', constraint_kind='fixed',
+           constraint_date=?, is_milestone=? WHERE id=?`,
+        nextStart, nextEnd, eta, milestone, rowId,
+      )
+    } else {
+      run('UPDATE row SET computed_start=?, is_milestone=? WHERE id=?', nextStart, milestone, rowId)
+    }
     return
   }
   const cur = get<{ duration: number | null; schedule_mode: string }>(
@@ -329,13 +364,22 @@ export function applyJiraDates(rowId: number, due: string | null, resolved: stri
   )
 }
 
-/** Due date wins. A resolution date is the end for a finished issue. Otherwise the row stays undated. */
+/** Start and ETA stay independent. A missing start is not filled in from the ETA. */
 function jiraDates(issue: Issue): { start: string | null; end: string | null; mode: string; kind: string; date: string | null; milestone: number } {
-  const due = issue.fields?.duedate ?? null
-  const resolved = (issue.fields?.resolutiondate ?? '').slice(0, 10) || null
-  const day = due || (stageOf(issue.fields?.status?.name).stage === 'done' ? resolved : null)
-  if (!day) return { start: null, end: null, mode: 'auto', kind: 'asap', date: null, milestone: 0 }
-  return { start: day, end: day, mode: 'manual', kind: 'fixed', date: day, milestone: 1 }
+  const start = jiraStartDay(issue.fields) || null
+  const eta = jiraEtaField(issue.fields)
+    || dayOf(issue.fields?.duedate)
+    || (stageOf(issue.fields?.status?.name).stage === 'done' ? dayOf(issue.fields?.resolutiondate) : '')
+    || null
+  if (!eta && !start) return { start: null, end: null, mode: 'auto', kind: 'asap', date: null, milestone: 0 }
+  return {
+    start,
+    end: eta,
+    mode: eta ? 'manual' : 'auto',
+    kind: eta ? 'fixed' : 'asap',
+    date: eta,
+    milestone: start && eta && start === eta ? 1 : 0,
+  }
 }
 
 function ensureSyncColumns(workbookId: number) {

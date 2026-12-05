@@ -240,7 +240,7 @@ function showHover(anchor, r) {
   const facts = el('div', 'hc-meta')
   facts.append(el('span', null, jiraStatusLabel(r.stage, r.statusName)))
   if (r.values?.owner?.displayName) facts.append(el('span', null, r.values.owner.displayName))
-  if (r.start) facts.append(el('span', null, `${r.start} → ${r.end}`))
+  if (r.start || r.eta || r.end) facts.append(el('span', null, spanText(r)))
   if (r.overdue) { const w = el('span', 'late', `${r.overdueDays}d late`); facts.append(w) }
   h.append(facts)
 
@@ -531,11 +531,27 @@ function componentTree(s, q) {
     if (q && !s.name.toLowerCase().includes(q)) {
       epics = epics.filter((r) => `${r.summary} ${r.issueKey ?? ''}`.toLowerCase().includes(q))
     }
+    const allRows = S.sheetRows[s.id] ?? []
+    const under = (epicId) => {
+      const kids = []
+      const walk = (id) => {
+        for (const x of allRows) if (x.parentId === id) { kids.push(x); walk(x.id) }
+      }
+      walk(epicId)
+      return kids
+    }
     for (const r of epics) {
       const on = S.focusEpicId === r.id && S.view === 'sheet'
-      const block = el('div', 'epitem' + (on ? ' active' : ''))
+      const blockedHere = !!r.blocked || under(r.id).some((x) => x.blocked)
+      const block = el('div', 'epitem' + (on ? ' active' : '') + (blockedHere ? ' blocked' : ''))
       const b = el('button', 't')
-      b.append(el('span', 'ename', r.summary))
+      const title = el('span', 'ename', r.summary)
+      if (blockedHere) {
+        const flag = el('span', null, ' ⛔')
+        flag.title = r.blocked ? 'This epic is blocked' : 'A task in this epic is blocked'
+        title.append(flag)
+      }
+      b.append(title)
       const desc = (r.description || '').trim().replace(/\s+/g, ' ')
       if (desc) {
         const d = el('span', 'edesc', desc)
@@ -624,7 +640,7 @@ function renderRail() {
     meta.append(el('span', null, `${s.done}/${s.total}`))
     if (s.overdue) {
       const o = el('span', 'chip late', `⚠${s.overdue}`)
-      o.title = `${s.overdue} row${s.overdue === 1 ? '' : 's'} past the end date`
+      o.title = `${s.overdue} row${s.overdue === 1 ? '' : 's'} past the ETA`
       meta.append(o)
     }
     if (s.updated) {
@@ -887,7 +903,7 @@ async function viewSheet() {
   const l2 = el('div', 'l2')
   l2.append(el('span', null, `${isComponent ? rows.filter((r) => r.level === 'epic').length + ' EPIC · ' : ''}${rows.filter((r) => r.level === 'feat').length} FEAT · ${rows.filter((r) => r.level === 'task').length} TASK · ${rows.filter((r) => r.level === 'subtask').length} SUBTASK`))
   l2.append(el('span', null, `${sheet.committed} committed`))
-  if (epicRow?.start) l2.append(el('span', null, `${epicRow.start} → ${epicRow.end}`))
+  if (epicRow && (epicRow.start || epicRow.eta || epicRow.end)) l2.append(el('span', null, spanText(epicRow)))
   const late = rows.filter((r) => r.overdue)
   if (late.length) {
     const w = el('span', 'late-pill', `⚠ ${late.length} overdue`)
@@ -1069,7 +1085,8 @@ function toggleCollapse(r, rows) {
 }
 
 function rowTr(r, rows, custom = []) {
-  const tr = el('tr', `lvl-${r.level}` + (r.overdue ? ' overdue' : ''))
+  const missed = missGap(r)
+  const tr = el('tr', `lvl-${r.level}` + (r.overdue ? ' overdue' : '') + (missed != null ? ' missed' : ''))
   tr.dataset.id = String(r.id)
   const hasKids = rows.some((x) => x.parentId === r.id)
   // Only flag the gate where closing is actually in play — a 🔒 on every
@@ -1146,27 +1163,17 @@ function rowTr(r, rows, custom = []) {
   startBtn.onclick = () => scheduleModal(r, 'start')
   startTd.append(startBtn); tr.append(startTd)
 
-  const endTd = el('td', 'mono')
+  const endTd = el('td', 'mono' + (missed != null ? ' missed' : ''))
   const endBtn = el('button', 'chip' + (r.end ? '' : ' blank'), r.end ?? '—')
   endBtn.title = 'Edit end date — the duration adjusts to match'
   endBtn.onclick = () => scheduleModal(r, 'end')
   endTd.append(endBtn)
-  if (r.overdue) {
-    const w = el('span', 'late', `⚠ ${r.overdueDays}d`)
-    w.title = `Past its end date by ${r.overdueDays} day${r.overdueDays === 1 ? '' : 's'} and not finished`
-    endTd.append(w)
-  } else if (r.dueSoon) {
-    const w = el('span', 'soon', r.dueInDays === 0 ? 'today' : `${r.dueInDays}d`)
-    w.title = r.dueInDays === 0 ? 'Due today' : `Due in ${r.dueInDays} days`
-    endTd.append(w)
-  } else if (r.end) endBtn.title = 'Computed from start + duration. Click to set an end date instead.'
+  if (r.end) endBtn.title = 'Computed from start + duration. Click to set an end date instead.'
   tr.append(endTd)
-  // Slack column removed by request — float reads on the Gantt, where it
-  // belongs; critical-path rows keep a red end date here.
   if (r.critical) { endTd.classList.add('critmark'); endTd.title = 'On the critical path' }
 
-  const etaTd = el('td', 'mono')
-  const etaDate = r.etaPinned ? r.constraintDate : r.end
+  const etaTd = el('td', 'mono' + (missed != null ? ' missed' : ''))
+  const etaDate = r.eta || null
   const etaBtn = el('button', 'chip' + (etaDate ? '' : ' blank'), etaDate ?? '—')
   etaBtn.title = r.etaPinned
     ? 'ETA is the Jira due date. Edit it to push a new due date.'
@@ -1175,6 +1182,20 @@ function rowTr(r, rows, custom = []) {
       : 'No Jira due date. Add a predecessor and a duration, or set an ETA.'
   etaBtn.onclick = () => etaModal(r)
   etaTd.append(etaBtn)
+  if (missed != null) {
+    const m = el('span', 'chip miss', missLabel(missed))
+    m.title = missTitle(r, missed)
+    etaTd.append(m)
+  }
+  if (r.overdue) {
+    const w = el('span', 'late', `⚠ ${r.overdueDays}d`)
+    w.title = `Past its ETA by ${r.overdueDays} day${r.overdueDays === 1 ? '' : 's'} and not finished`
+    etaTd.append(w)
+  } else if (r.dueSoon) {
+    const w = el('span', 'soon', r.dueInDays === 0 ? 'today' : `${r.dueInDays}d`)
+    w.title = r.dueInDays === 0 ? 'ETA is today' : `ETA in ${r.dueInDays} days`
+    etaTd.append(w)
+  }
   tr.append(etaTd)
 
   const pv = r.values?.priority?.value
@@ -1279,7 +1300,7 @@ async function predEditor(anchor, r) {
       const g = data.groups.find((x) => x.id === scope.value)
       rowSel.innerHTML = ''
       for (const c of g.candidates) {
-        const o = el('option', null, `${c.token}  ${c.level === 'epic' ? '◆' : c.level === 'feat' ? '▸' : '·'} ${c.summary}${c.start ? `  (${c.start} → ${c.end})` : ''}`)
+        const o = el('option', null, `${c.token}  ${c.level === 'epic' ? '◆' : c.level === 'feat' ? '▸' : '·'} ${c.summary}${c.start || c.eta || c.end ? `  (${spanText(c)})` : ''}`)
         o.value = String(c.id); rowSel.append(o)
       }
       hint.textContent = g.hint ?? ''
@@ -1313,7 +1334,7 @@ async function predEditor(anchor, r) {
     }
     m.append(advBtn, adv)
 
-    const note = el('div', 'note warn', "Starts after the predecessor's end date. Cycles and scope are checked before anything is written; dates recompute immediately.")
+    const note = el('div', 'note warn', "Starts after the predecessor's ETA. Cycles and scope are checked before anything is written; dates recompute immediately.")
     m.append(note)
     const a = el('div', 'acts')
     const c = el('button', 'tb', 'Close'); c.onclick = close
@@ -2102,7 +2123,7 @@ function scheduleModal(r, focus) {
     m.append(el('div', 'step', `${rowName(r)} · any two of start, duration and end set the third`))
 
     if (derived) {
-      m.append(el('div', 'note warn', `This ${r.level.toUpperCase()} spans its children (${r.start ?? '—'} → ${r.end ?? '—'}). Change the dates on the work beneath it.`))
+      m.append(el('div', 'note warn', `This ${r.level.toUpperCase()} spans its children (${spanText(r) || '—'}). Change the start and ETA on the work beneath it.`))
       const a0 = el('div', 'acts'); const c0 = el('button', 'tb', 'Close'); c0.onclick = close; a0.append(c0); m.append(a0)
       return
     }
@@ -2870,7 +2891,8 @@ async function viewCommit() {
 }
 
 function cardFor(r) {
-  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (r.pinned ? ' pinned' : ''))
+  const missed = missGap(r)
+  const c = el('div', 'card' + (r.blocked ? ' blk' : '') + (r.overdue ? ' is-late' : '') + (missed != null ? ' is-missed' : '') + (r.pinned ? ' pinned' : ''))
   c.style.borderTopColor = featColorVar(r)
   c.draggable = true
   c.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(r.id))
@@ -2904,9 +2926,14 @@ function cardFor(r) {
   t.append(r.issueKey ? keyLink(r.issueKey, 'ckey') : el('span', 'ckey', '—'), document.createTextNode(' '), el('span', 'csum', r.summary))
   c.append(t)
   const row = el('div', 'r')
+  if (missed != null) {
+    const m = el('span', 'chip miss', missLabel(missed))
+    m.title = missTitle(r, missed)
+    row.append(m)
+  }
   if (r.overdue) {
     const w = el('span', 'late', `${r.overdueDays}d late`)
-    w.title = `End date was ${r.end} and the work is not finished`
+    w.title = `ETA was ${r.eta || r.end} and the work is not finished`
     row.append(w)
   } else if (r.dueSoon) row.append(el('span', 'soon', r.dueInDays === 0 ? 'due today' : `due ${r.dueInDays}d`))
   const sc = stageChip(r.stage, r.blocked, false, r.statusName); sc.style.cursor = 'pointer'
@@ -3286,6 +3313,42 @@ function buildGanttFilterBar(d, shownCount) {
   return fb
 }
 
+/** Left edge is Start. Right edge is ETA (the due date), not the schedule end. */
+/** Days the ETA sits after the End date. Any gap is a missed task. */
+function missGap(r) {
+  if (!r?.end || !r?.eta || r.end === r.eta) return null
+  const ms = Date.parse(r.eta + 'T00:00:00Z') - Date.parse(r.end + 'T00:00:00Z')
+  if (!Number.isFinite(ms) || ms === 0) return null
+  return Math.round(ms / 86400000)
+}
+function missLabel(days) {
+  return `missed ${Math.abs(days)}d`
+}
+function missTitle(r, days) {
+  const way = days > 0 ? 'after' : 'before'
+  return `ETA ${r.eta} is ${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} ${way} End ${r.end}`
+}
+
+function spanOf(r) {
+  const start = r?.start || null
+  const eta = r?.eta || r?.end || null
+  return { start, eta }
+}
+
+function spanText(r) {
+  const { start, eta } = spanOf(r)
+  if (!start && !eta) return ''
+  return `${start ?? '—'} → ${eta ?? '—'}`
+}
+
+function placedSpan(b) {
+  const { start, eta } = spanOf(b)
+  if (!start && !eta) return null
+  const left = start && eta && eta < start ? eta : (start || eta)
+  const right = start && eta && eta < start ? start : (eta || start)
+  return { start, eta, left, right }
+}
+
 async function viewGantt() {
   const seq = S.paintSeq
   if (!await ensureEpicBoard()) {
@@ -3363,7 +3426,7 @@ async function viewGantt() {
   }
 
   const bars = d.bars
-  const dated = bars.filter((b) => b.start && b.end)
+  const dated = bars.filter((b) => placedSpan(b))
   if (!dated.length) {
     const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
     if (!fresh(seq)) return
@@ -3376,8 +3439,8 @@ async function viewGantt() {
     $('#view').append(buildGanttFilterBar(d, 0))
     return
   }
-  const min = new Date(Math.min(...dated.map((b) => +new Date(b.start))) - 3 * DAYMS)
-  const max = new Date(Math.max(...dated.map((b) => +new Date(b.end))) + 6 * DAYMS)
+  const min = new Date(Math.min(...dated.map((b) => +new Date(placedSpan(b).left))) - 3 * DAYMS)
+  const max = new Date(Math.max(...dated.map((b) => +new Date(placedSpan(b).right))) + 6 * DAYMS)
   const days = Math.ceil((+max - +min) / DAYMS)
   // Fit the span to the pane at the coarsest zoom, so "month" fills the width
   // instead of leaving the chart stranded in a corner.
@@ -3392,7 +3455,7 @@ async function viewGantt() {
   const left = el('div'); left.id = 'gleft'
   const right = el('div'); right.id = 'gright'
   const lh = el('div', 'grow head')
-  for (const [w, t] of [[30, '#'], [250, 'Summary'], [56, 'Pred'], [40, 'Dur']]) {
+  for (const [w, t] of [[30, '#'], [220, 'Summary'], [72, 'Start'], [72, 'ETA'], [56, 'Pred'], [40, 'Dur']]) {
     const c = el('div', 'gcell', t); c.style.cssText = `width:${w}px;flex:none`; lh.append(c)
   }
   left.append(lh)
@@ -3400,7 +3463,7 @@ async function viewGantt() {
     const r = el('div', 'grow')
     const cell = (w, txt, cls) => { const c = el('div', 'gcell' + (cls ? ' ' + cls : ''), txt); c.style.cssText = `width:${w}px;flex:none`; return c }
     r.append(cell(30, String(b.serial ?? ''), 'mono'))
-    const sm = el('div', 'gcell'); sm.style.cssText = 'width:250px;flex:none'
+    const sm = el('div', 'gcell'); sm.style.cssText = 'width:220px;flex:none'
     const dot = el('span', 'bar-dot'); dot.style.cssText = `background:${barColorFor(b)};margin-right:5px`
     sm.append(dot)
     if (b.issueKey) sm.append(keyLink(b.issueKey, 'key'))
@@ -3409,6 +3472,24 @@ async function viewGantt() {
     const mark = b.level === 'epic' ? '◆ ' : b.level === 'feat' ? '▸ ' : '↳ '
     sm.append(el('span', null, '  '.repeat(d) + mark + (b.spawnTemplate ? '⤷' : '') + b.summary))
     sm.title = rowName(b); r.append(sm)
+    const { start: spanStart, eta: spanEta } = spanOf(b)
+    const scell = cell(72, spanStart ?? '—', 'mono')
+    scell.style.cursor = 'pointer'
+    scell.title = 'Edit start'
+    scell.onclick = (e) => { e.stopPropagation(); scheduleModal(b, 'start') }
+    r.append(scell)
+    const ecell = cell(72, spanEta ?? '—', 'mono')
+    ecell.style.cursor = 'pointer'
+    ecell.title = 'Edit ETA'
+    const gap = missGap(b)
+    if (gap != null) {
+      ecell.style.background = 'var(--warn-bg)'
+      ecell.style.color = 'var(--warn-fg)'
+      ecell.title = missTitle(b, gap)
+      ecell.textContent = `${spanEta} · ${missLabel(gap)}`
+    }
+    ecell.onclick = (e) => { e.stopPropagation(); etaModal(b) }
+    r.append(ecell)
     const pc = cell(56, b.predecessors.map((p) => p.token + (p.type === 'FS' ? '' : p.type)).join(','), 'mono')
     pc.style.cursor = 'pointer'; pc.title = 'Edit predecessors'
     pc.onclick = (e) => predEditor(e.currentTarget, b)
@@ -3452,11 +3533,12 @@ async function viewGantt() {
   }
   for (const b of bars) {
     const i = idx.get(b.id), y = HH + i * RH + 6
-    if (!b.start || !b.end) {
-      const t = mk('text', { x: 6, y: y + 10 }); t.textContent = '⚠ undated — set a duration or predecessor'
+    const place = placedSpan(b)
+    if (!place) {
+      const t = mk('text', { x: 6, y: y + 10 }); t.textContent = '⚠ undated — set a start and an ETA'
       t.setAttribute('fill', 'var(--warn-fg)'); svg.append(t); continue
     }
-    const x0 = x(b.start), x1 = x(b.end) + px, w = Math.max(x1 - x0, 3)
+    const x0 = x(place.left), x1 = x(place.right) + px, w = Math.max(x1 - x0, 3)
     const isParent = bars.some((o) => o.parentId === b.id) || b.level === 'epic'
     const derived = isParent && b.duration == null
     const color = barColorFor(b)
@@ -3472,15 +3554,27 @@ async function viewGantt() {
     rect.style.cursor = 'pointer'
     rect.onclick = () => scheduleModal(b)
     const ti = mk('title')
-    ti.textContent = `${rowName(b)}\n${b.start} → ${b.end} · ${b.duration ?? '—'}d\nstage ${b.stage} · slack ${b.slack ?? '—'}d${b.critical ? ' · CRITICAL' : ''}${derived ? '\n(derived from children)' : ''}\nclick to edit`
+    const gap = missGap(b)
+    ti.textContent = `${rowName(b)}\nStart ${place.start ?? '—'} → ETA ${place.eta ?? '—'}${b.end ? ` · End ${b.end}` : ''}${b.duration != null ? ` · ${b.duration}d` : ''}\nstage ${b.stage} · slack ${b.slack ?? '—'}d${b.critical ? ' · CRITICAL' : ''}${gap != null ? `\n${missTitle(b, gap)}` : ''}${derived ? '\n(derived from children)' : ''}\nclick to edit`
     rect.append(ti); svg.append(rect)
+    if (gap != null && !b.blocked) {
+      rect.setAttribute('stroke', 'var(--warn-br)')
+      rect.setAttribute('stroke-width', '2.5')
+    }
     if (b.overdue) {
-      // Past its end and unfinished: outline red and mark how far over.
+      // Past its ETA and unfinished: outline red and mark how far over.
       rect.setAttribute('stroke', 'var(--blocked-br)')
       rect.setAttribute('stroke-width', '2')
       const t = mk('text', { x: x1 + 4, y: y + 11 })
       t.textContent = `⚠ ${b.overdueDays}d`
       t.setAttribute('fill', 'var(--blocked-fg)')
+      t.setAttribute('font-weight', '600')
+      svg.append(t)
+    }
+    if (gap != null) {
+      const t = mk('text', { x: x1 + (b.overdue ? 42 : 4), y: y + 11 })
+      t.textContent = missLabel(gap)
+      t.setAttribute('fill', 'var(--warn-fg)')
       t.setAttribute('font-weight', '600')
       svg.append(t)
     }
@@ -3498,17 +3592,20 @@ async function viewGantt() {
   if (S.showDeps) {
     for (const e of d.deps) {
       const to = bars.find((b) => b.id === e.to)
-      if (!to?.start) continue
-      const ty = HH + idx.get(e.to) * RH + 13, txp = x(to.start)
+      const toPlace = to ? placedSpan(to) : null
+      if (!toPlace) continue
+      const ty = HH + idx.get(e.to) * RH + 13, txp = x(toPlace.left)
       if (!e.inView) {
         svg.append(mk('path', { d: `M ${Math.max(txp - 24, 2)} ${ty} L ${txp - 3} ${ty}` }, 'dep cross'))
         const t = mk('text', { x: Math.max(txp - 22, 2), y: ty - 4 }); t.textContent = '↗ other epic'
         t.setAttribute('fill', 'var(--accent)'); svg.append(t); continue
       }
       const from = bars.find((b) => b.id === e.from)
-      if (!from?.end) continue
+      const fromPlace = from ? placedSpan(from) : null
+      if (!fromPlace) continue
       const fy = HH + idx.get(e.from) * RH + 13
-      const fx = e.type === 'SS' ? x(from.start) : x(from.end) + px
+      const fromStart = e.type === 'SS' || e.type === 'SF'
+      const fx = fromStart ? x(fromPlace.left) : x(fromPlace.right) + px
       const midX = Math.max(fx + 7, txp - 9)
       // The binding predecessor is drawn solid; the others are slack and fade back.
       const drives = (to.predecessors ?? []).some((p) => p.rowId === e.from && p.driving)
@@ -3562,7 +3659,7 @@ async function viewGantt() {
       legend.append(sw(epicColorVar(b), (sh?.name ?? '').slice(0, 20)))
     }
   }
-  legend.append(el('span', null, '· hollow = derived · faded = not committed · ⚠ red = past its end date · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
+  legend.append(el('span', null, '· bar runs from Start to ETA · amber = End and ETA differ (missed) · hollow = derived · faded = not committed · ⚠ red = past its ETA · blue dashed = cross-epic · solid arrow = the predecessor driving the date · click a bar to edit'))
   lg.append(legend); $('#view').append(lg)
 }
 

@@ -1,0 +1,18 @@
+[Unit]
+Description=Chia — Jira sheets, Jira sync, and git sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/jira-sheets
+Environment=PORT=8080
+Environment=HOST=0.0.0.0
+Environment=CHIA_WORKERS=1
+Environment=PATH=%h/.local/node-v24.6.0-linux-x64/bin:/usr/bin:/bin
+ExecStart=%h/.local/node-v24.6.0-linux-x64/bin/node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/index.ts
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

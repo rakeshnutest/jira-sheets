@@ -3293,7 +3293,13 @@ async function viewGit() {
     dTd.append(db); tr.append(dTd)
     tbl.querySelector('tbody').append(tr)
   }
-  if (!st.repos.length) tbl.querySelector('tbody').append(el('tr')).appendChild(el('td', null, 'No repos yet.'))
+  if (!st.repos.length) {
+    const tr = el('tr')
+    const td = el('td', null, 'No repos yet.')
+    td.colSpan = 7
+    tr.append(td)
+    tbl.querySelector('tbody').append(tr)
+  }
   body.append(tbl)
   const arow = el('div', 'inline')
   const rin = el('input'); rin.placeholder = 'owner/name or https://github.com/owner/name'; rin.style.minWidth = '320px'

@@ -825,7 +825,11 @@ async function viewSheet() {
       ? `Co-owner: ${epicFocus.values.co_owner.displayName}` : 'Co-owner ▾')
     cob.title = 'Jira has one assignee. Push adds the co-owner as a comment on the issue.'
     cob.onclick = (e) => pickUser(e.currentTarget, epicFocus, 'co_owner')
-    epicPeople.push({ el: ob }, { el: cob })
+    const links = epicFocus.values?.links ?? []
+    const lb = el('button', 'tb', links.length ? `Links (${links.length}) ▾` : 'Links ▾')
+    lb.title = 'Docs and links on this epic'
+    lb.onclick = (e) => linksMenu(e.currentTarget, epicFocus)
+    epicPeople.push({ el: ob }, { el: cob }, { el: lb })
   }
   topbar([
     epicFocus ? epicFocus.summary : sheet.name,
@@ -870,29 +874,11 @@ async function viewSheet() {
     cob.style.padding = '1px 7px'; cob.title = 'The epic\'s co-owner'
     cob.onclick = (e) => pickUser(e.currentTarget, epicRow, 'co_owner')
     l1.append(cob)
-    const docs = (epicRow.values?.links ?? []).filter((l) => l.type === 'design')
-    const db = el('button', 'tb', docs.length ? `📄 Design docs (${docs.length}) ▾` : '📄 Add design doc')
+    const docs = epicRow.values?.links ?? []
+    const db = el('button', 'tb', docs.length ? `Links (${docs.length}) ▾` : 'Links ▾')
     db.style.padding = '1px 7px'
-    db.title = docs.length ? 'Open a design doc' : 'Attach the design documents for this epic'
-    // With docs attached the chip is a dropdown: each doc opens directly,
-    // managing lives one entry below. With none, straight to the add dialog.
-    db.onclick = (e) => {
-      if (!docs.length) return designDocsModal(epicRow)
-      popover(e.currentTarget, (p, close) => {
-        p.append(el('div', 'hd', `Design docs — ${docs.length}`))
-        for (const d of docs) {
-          const b = el('button')
-          b.append(el('span', null, '📄'), el('span', null, d.title || d.url.slice(0, 44)))
-          b.title = d.url
-          b.onclick = () => { close(); window.open(d.url, '_blank', 'noreferrer') }
-          p.append(b)
-        }
-        p.append(el('div', 'sep'))
-        const mg = el('button', null, '✎ Add / manage docs…')
-        mg.onclick = () => { close(); designDocsModal(epicRow) }
-        p.append(mg)
-      })
-    }
+    db.title = 'Docs and links on this epic'
+    db.onclick = (e) => linksMenu(e.currentTarget, epicRow)
     l1.append(db)
     const predB = el('button', 'tb', epicRow.predecessors.length ? `Pred: ${epicRow.predecessors.map((x) => x.token).join(', ')}` : '+ Predecessor')
     predB.style.padding = '1px 7px'; predB.title = 'An epic can depend on another epic'
@@ -1213,8 +1199,8 @@ function rowTr(r, rows, custom = []) {
 
   const ln = el('td'); const links = r.values?.links ?? []
   const lbtn = el('button', 'chip' + (links.length ? '' : ' blank'), links.length ? `🔗 ${links.length}` : '+')
-  lbtn.title = links.length ? links.map((l) => `${l.type}: ${l.url}`).join('\n') : 'Add a link'
-  lbtn.onclick = () => linksModal(r); ln.append(lbtn); tr.append(ln)
+  lbtn.title = links.length ? 'Open a doc, or add another link' : 'Add a link'
+  lbtn.onclick = (e) => linksMenu(e.currentTarget, r); ln.append(lbtn); tr.append(ln)
 
   const lb = el('td'); const lbb = el('button', 'chip' + (r.labels.length ? '' : ' blank'), '+')
   lbb.title = 'Edit labels'; lbb.onclick = (e) => pickLabels(e.currentTarget, r)
@@ -1871,7 +1857,7 @@ function rowMenu(anchor, r, rows) {
     for (const childLevel of (S.boot.allowedChildren?.[r.level] ?? [])) {
       add(`+ Add ${childLevel.toUpperCase()}`, () => addRow(childLevel, r.id))
     }
-    add(r.level === 'epic' ? '📄 Design docs' : 'Add link', () => r.level === 'epic' ? designDocsModal(r) : linksModal(r))
+    add('Add link', () => linksModal(r))
     add(r.committed === 1 ? 'Decommit' : r.committed === 0 ? 'Clear commit' : 'Commit', () => cycleCommit(r))
     add('Create follow-ups (testing + automation)', () => spawnFlow(r, [
       { id: 'testing', summary: `[Testing] ${r.summary}`, owner: r.values?.reviewer?.displayName ?? null },
@@ -2290,6 +2276,27 @@ function designDocsModal(r) {
       normalizeDialog(m, close)
     }
     render()
+  })
+}
+
+/** Dropdown of the docs already on the row, plus a way to add another. */
+function linksMenu(anchor, r) {
+  const links = r.values?.links ?? []
+  popover(anchor, (p, close) => {
+    p.append(el('div', 'hd', links.length ? `Docs — ${links.length}` : 'Docs'))
+    if (!links.length) p.append(el('div', 'note warn', 'No docs yet.'))
+    for (const l of links) {
+      const b = el('button')
+      const type = LINK_TYPES.find((t) => t[0] === l.type)?.[1] ?? l.type
+      b.append(el('span', null, '📄'), el('span', null, l.title || l.url))
+      b.title = `${type}\n${l.url}`
+      b.onclick = () => { close(); window.open(l.url, '_blank', 'noreferrer') }
+      p.append(b)
+    }
+    p.append(el('div', 'sep'))
+    const add = el('button', null, 'Add link…')
+    add.onclick = () => { close(); linksModal(r) }
+    p.append(add)
   })
 }
 
@@ -2952,8 +2959,9 @@ function cardFor(r) {
     row.append(more)
   }
   if ((r.values?.links ?? []).length) {
-    const lk = el('span', 'chip', `🔗${r.values.links.length}`)
-    lk.title = r.values.links.map((l) => `${l.type}: ${l.url}`).join('\n')
+    const lk = el('button', 'chip', `🔗${r.values.links.length}`)
+    lk.title = 'Open a doc'
+    lk.onclick = (e) => { e.stopPropagation(); linksMenu(e.currentTarget, r) }
     row.append(lk)
   }
   {

@@ -18,7 +18,8 @@ type RowRec = {
   position: number; serial: number | null; summary: string; description: string | null
   issue_key: string | null; stage: string | null; status_name: string | null
   blocked: number; duration: number | null; duration_unit: string
-  schedule_mode: string; computed_start: string | null; computed_end: string | null
+  schedule_mode: string; constraint_kind: string; constraint_date: string | null
+  computed_start: string | null; computed_end: string | null
   total_slack: number | null; on_critical_path: number; schedule_error: string | null
   committed: number | null; spawn_template_id: string | null; bar_color: string | null
   sync_state: string; pinned: number
@@ -248,7 +249,12 @@ function hydrate(r: RowRec) {
     serial: r.serial, summary: r.summary, description: r.description,
     issueKey: r.issue_key, stage: r.stage, statusName: r.status_name, blocked: !!r.blocked,
     duration: r.duration, durationUnit: r.duration_unit, scheduleMode: r.schedule_mode,
+    constraintKind: r.constraint_kind, constraintDate: r.constraint_date,
     start: r.computed_start, end: r.computed_end,
+    eta: r.schedule_mode === 'manual' && r.constraint_kind === 'fixed' && r.constraint_date
+      ? r.constraint_date
+      : r.computed_end,
+    etaPinned: r.schedule_mode === 'manual' && r.constraint_kind === 'fixed' && !!r.constraint_date,
     slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
     committed: r.committed, spawnTemplate: r.spawn_template_id, barColor: r.bar_color,
     pinned: !!r.pinned,
@@ -483,7 +489,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Stage change. Gate-checked for `done` (§7.4); spawn preview returned (§7.6). */
-  app.post<{ Params: { id: string }; Body: { stage: Stage; override?: boolean } }>(
+  app.post<{ Params: { id: string }; Body: { stage: Stage; override?: boolean; statusName?: string } }>(
     '/api/rows/:id/stage',
     async (req, reply) => {
       const id = Number(req.params.id)
@@ -491,6 +497,7 @@ export function registerData(app: FastifyInstance) {
       if (!STAGES.includes(stage)) {
         return reply.code(400).send({ error: { code: 'bad_stage', message: `stage must be one of ${STAGES.join(', ')}` } })
       }
+      const statusName = (req.body?.statusName ?? '').trim().slice(0, 80)
       const r = get<RowRec>('SELECT * FROM row WHERE id=? AND deleted_at IS NULL', id)
       if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
 
@@ -507,7 +514,7 @@ export function registerData(app: FastifyInstance) {
         : ['done', 'testing_done', 'automation_done'].includes(stage) ? 'done' : 'indeterminate'
       run(
         "UPDATE row SET stage=?, status_name=?, status_category=?, sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?",
-        stage, stage.replace(/_/g, ' '), cat, now(), id,
+        stage, statusName || stage.replace(/_/g, ' '), cat, now(), id,
       )
 
       let spawn: { templates: Array<{ id: string; summary: string; owner: string | null }> } | null = null
@@ -583,13 +590,47 @@ export function registerData(app: FastifyInstance) {
   })
 
   /** Scheduling edit: duration / dates / mode. Returns the blast radius (§7.8). */
-  app.patch<{ Params: { id: string }; Body: { duration?: number | null; durationUnit?: string; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
+  app.patch<{ Params: { id: string }; Body: { duration?: number | null; durationUnit?: string; start?: string; end?: string; eta?: string | null; mode?: 'auto' | 'manual'; preview?: boolean } }>(
     '/api/rows/:id/schedule',
     async (req, reply) => {
       const id = Number(req.params.id)
       const r = get<RowRec>('SELECT * FROM row WHERE id=?', id)
       if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
       const wb = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)!
+
+      if (req.body && 'eta' in req.body) {
+        const eta = req.body.eta
+        if (eta != null && !/^\d{4}-\d{2}-\d{2}$/.test(eta)) {
+          return reply.code(400).send({ error: { code: 'bad_eta', message: 'ETA must be a YYYY-MM-DD date.' } })
+        }
+        tx(() => {
+          if (eta) {
+            run(
+              `UPDATE row SET schedule_mode='manual', constraint_kind='fixed', constraint_date=?,
+                 computed_start=?, computed_end=?, is_milestone=1,
+                 sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=?
+               WHERE id=?`,
+              eta, eta, eta, now(), id,
+            )
+          } else {
+            run(
+              `UPDATE row SET schedule_mode='auto', constraint_kind='fixed', constraint_date=NULL, is_milestone=0,
+                 sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=?
+               WHERE id=?`,
+              now(), id,
+            )
+            if (r.duration == null) run('UPDATE row SET computed_start=NULL, computed_end=NULL WHERE id=?', id)
+          }
+        })
+        const res = recompute(wb.workbook_id)
+        const after = get<{ computed_end: string | null; constraint_date: string | null }>(
+          'SELECT computed_end, constraint_date FROM row WHERE id=?', id,
+        )
+        return {
+          ok: true, scheduled: res.updated, cycles: res.cycles, errors: res.errors,
+          eta: after?.constraint_date ?? after?.computed_end ?? null,
+        }
+      }
 
       if (req.body?.preview && req.body.start && req.body.end) {
         return previewShift(wb.workbook_id, id, req.body.start, req.body.end)

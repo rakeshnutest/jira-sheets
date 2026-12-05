@@ -104,8 +104,11 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .comphead{display:flex;align-items:center;gap:2px;padding:6px 8px 6px 8px;width:100%}
 .comphead .tw{width:18px;flex:none;color:var(--fg-mute);font-size:11px;padding:2px 0}
 .comphead .nm{flex:1;text-align:left;font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 0}
-.comphead .add{flex:none;color:var(--fg-mute);font-size:15px;line-height:1;padding:0 6px}
-.comphead .add:hover,.comphead .tw:hover,.comphead .nm:hover{color:var(--fg)}
+.comphead .add,.comphead .x{flex:none;color:var(--fg-mute);font-size:15px;line-height:1;padding:0 6px}
+.comphead .x{font-size:16px}
+.comphead .add:hover,.comphead .x:hover,.comphead .tw:hover,.comphead .nm:hover{color:var(--fg)}
+.epacts .x{height:20px;padding:0 6px;font-size:14px;color:var(--fg-mute)}
+.epacts .x:hover{color:var(--fg)}
 .epitem{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:5px 12px 5px 34px;
   border-left:3px solid transparent;font-size:12.5px}
 .epitem .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}

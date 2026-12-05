@@ -110,11 +110,23 @@ function stageChip(stage, blocked, gateLocked, statusName) {
   if (gateLocked) { const l = el('span', 'lock', '🔒'); l.title = 'Close gate: needs a Gerrit or design link'; n.append(l) }
   return n
 }
+const JIRA_STATUSES = [
+  ['Open', 'to_start'],
+  ['Reopened', 'to_start'],
+  ['Need Info', 'testing_pending'],
+  ['In Progress', 'in_progress'],
+  ['Resolved', 'done'],
+  ['Closed', 'done'],
+]
+const PIPELINE_STATUS = {
+  to_start: 'Open', in_progress: 'In Progress', done: 'Resolved',
+  testing_pending: 'Need Info', testing_done: 'Resolved', automation_done: 'Resolved',
+}
 function jiraStatusLabel(stage, statusName) {
   const pipeline = (stage ?? '').replace(/_/g, ' ')
   const name = (statusName ?? '').trim()
-  if (name && name.toLowerCase() !== pipeline) return name
-  return STAGE_LABEL[stage] ?? name ?? pipeline
+  if (name && name.toLowerCase() !== pipeline && name.toLowerCase() !== (STAGE_LABEL[stage] ?? '').toLowerCase()) return name
+  return PIPELINE_STATUS[stage] ?? STAGE_LABEL[stage] ?? name ?? pipeline
 }
 const KIND_LABEL = { epic: 'EPIC', feat: 'FEAT', task: 'TASK', bug: 'BUG', subtask: 'SUB' }
 function commitChip(v) {
@@ -163,7 +175,7 @@ function showHover(anchor, r) {
 
   // One line of facts, so even an empty row's popup carries something useful.
   const facts = el('div', 'hc-meta')
-  facts.append(el('span', null, STAGE_LABEL[r.stage] ?? r.stage ?? ''))
+  facts.append(el('span', null, jiraStatusLabel(r.stage, r.statusName)))
   if (r.values?.owner?.displayName) facts.append(el('span', null, r.values.owner.displayName))
   if (r.start) facts.append(el('span', null, `${r.start} → ${r.end}`))
   if (r.overdue) { const w = el('span', 'late', `${r.overdueDays}d late`); facts.append(w) }
@@ -438,7 +450,10 @@ function componentTree(s, q) {
       add('Pull existing epic', () => pullEpicDialog())
     })
   }
-  head.append(tw, name, plus)
+  const del = el('button', 'x', '×')
+  del.title = 'Delete component'
+  del.onclick = (e) => { e.stopPropagation(); deleteComponent(s) }
+  head.append(tw, name, plus, del)
   wrap.append(head)
   if (!folded) {
     let epics = (S.sheetRows[s.id] ?? []).filter((r) => r.level === 'epic')
@@ -465,6 +480,10 @@ function componentTree(s, q) {
         }
         acts.append(btn)
       }
+      const del = el('button', 'tb mini x', '×')
+      del.title = 'Delete epic'
+      del.onclick = (e) => { e.stopPropagation(); deleteEpic(r) }
+      acts.append(del)
       block.append(b, acts)
       wrap.append(block)
     }
@@ -566,6 +585,40 @@ function renderRail() {
   }
 }
 
+function deleteComponent(s) {
+  modal((m, c) => {
+    m.append(el('h3', null, `Delete component "${s.name}"?`))
+    m.append(el('div', 'note err', `Removes this component and its ${s.total ?? 0} rows from the local sheet. Jira is not changed.`))
+    const a = el('div', 'acts'); const x = el('button', 'tb', 'Cancel'); x.onclick = c
+    const y = el('button', 'tb', 'Delete')
+    y.onclick = async () => {
+      c()
+      await guard(() => api(`/api/sheets/${s.id}`, { method: 'DELETE' }), 'Component deleted')
+      if (S.sheetId === s.id) { S.sheetId = null; S.focusEpicId = null }
+      await reload()
+    }
+    a.append(x, y); m.append(a)
+  })
+}
+
+function deleteEpic(r) {
+  modal((m, c) => {
+    m.append(el('h3', null, `Delete epic "${r.summary}"?`))
+    m.append(el('div', 'note err', 'Removes this epic and the FEATs and tasks under it from the local sheet. Jira is not changed.'))
+    const a = el('div', 'acts'); const x = el('button', 'tb', 'Cancel'); x.onclick = c
+    const y = el('button', 'tb', 'Delete')
+    y.onclick = async () => {
+      c()
+      await guard(() => api(`/api/rows/${r.id}`, { method: 'DELETE' }), 'Epic deleted')
+      if (S.focusEpicId === r.id) S.focusEpicId = null
+      if (S.boardEpicId === r.id) S.boardEpicId = null
+      S.treeLoaded.delete(r.id)
+      await reload()
+    }
+    a.append(x, y); m.append(a)
+  })
+}
+
 function sheetMenu(anchor, s) {
   popover(anchor, (p, close) => {
     p.append(el('div', 'hd', s.name))
@@ -583,14 +636,7 @@ function sheetMenu(anchor, s) {
       a.append(x, y); m.append(a)
     }))
     p.append(el('div', 'sep'))
-    add(s.component_id ? 'Delete component…' : 'Delete epic…', () => modal((m, c) => {
-      m.append(el('h3', null, `Delete "${s.name}"?`))
-      m.append(el('div', 'note err', `This removes the sheet and all ${s.total} rows under it from the local database. Irreversible.`))
-      const a = el('div', 'acts'); const x = el('button', 'tb', 'Cancel'); x.onclick = c
-      const y = el('button', 'tb', 'Delete')
-      y.onclick = async () => { c(); await guard(() => api(`/api/sheets/${s.id}`, { method: 'DELETE' }), 'Deleted'); S.sheetId = null; await reload() }
-      a.append(x, y); m.append(a)
-    }))
+    add(s.component_id ? 'Delete component…' : 'Delete epic…', () => deleteComponent(s))
   })
 }
 
@@ -694,7 +740,7 @@ async function viewSheet() {
   h.ondblclick = () => sheetMenu(h, sheet)
   l1.append(h)
   if (!isComponent && epicRow) {
-    const sc = stageChip(epicRow.stage, epicRow.blocked, false)
+    const sc = stageChip(epicRow.stage, epicRow.blocked, false, epicRow.statusName)
     sc.style.cursor = 'pointer'; sc.onclick = (e) => stageMenu(e.currentTarget, epicRow)
     l1.append(sc)
 
@@ -769,17 +815,38 @@ async function viewSheet() {
   const t = el('table', 'grid')
   const BUILTIN = ['summary', 'description', 'priority', 'kpi_alignment', 'owner', 'links', 'labels']
   // Any column added in the admin dashboard shows up here automatically.
-  const custom = (S.boot.fields ?? []).filter((f) => !BUILTIN.includes(f.key) && !f.hidden)
-  const cols = ['#', 'Summary', 'Key', 'Stage', 'Predecessors', 'Dur', 'Start', 'End',
+  const HIDDEN_FIELDS = new Set(['component', 'subcomponent', 'epic_name', 'fix_version', 'reporter', 'primary_component'])
+  const custom = (S.boot.fields ?? []).filter((f) => !BUILTIN.includes(f.key) && !f.hidden && !HIDDEN_FIELDS.has(f.key))
+  const cols = ['#', 'Summary', 'Key', 'Stage', 'Predecessors', 'Dur', 'Start', 'End', 'ETA',
     'Priority', 'KPI', 'Owner', '🔗', 'Labels', ...custom.map((f) => f.label), '⇧', '']
   const thead = el('thead'); const htr = el('tr')
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
   thead.append(htr); t.append(thead)
   const tb = el('tbody')
   const visible = (r) => { let p = r.parentId; while (p) { if (S.collapsed.has(p)) return false; p = rows.find((x) => x.id === p)?.parentId } return true }
-  const gridRows = isComponent
+  let gridRows = isComponent
     ? (epicFocus ? rows.filter((r) => r.id !== epicFocus.id && epicUnder(r, epicFocus.id, rows)) : [])
     : rows
+  const rowMatches = (r) => {
+    if (S.filters.owners.size) {
+      const name = r.values?.owner?.name
+      if (!name || !S.filters.owners.has(name)) return false
+    }
+    if (S.filters.labels.size && ![...S.filters.labels].some((l) => (r.labels ?? []).includes(l))) return false
+    return true
+  }
+  const filtering = S.filters.owners.size || S.filters.labels.size
+  if (filtering) {
+    const keep = new Set()
+    for (const r of gridRows) {
+      if (!rowMatches(r)) continue
+      keep.add(r.id)
+      let p = r.parentId
+      while (p) { keep.add(p); p = rows.find((x) => x.id === p)?.parentId }
+    }
+    gridRows = gridRows.filter((r) => keep.has(r.id))
+  }
+  sheetFilterBar(gridRows.length, isComponent ? rows.filter((r) => epicFocus && epicUnder(r, epicFocus.id, rows)).length : rows.length, rows)
   for (const r of gridRows) if (visible(r)) tb.append(rowTr(r, rows, custom))
   t.append(tb)
 
@@ -890,6 +957,18 @@ function rowTr(r, rows, custom = []) {
   // Slack column removed by request — float reads on the Gantt, where it
   // belongs; critical-path rows keep a red end date here.
   if (r.critical) { endTd.classList.add('critmark'); endTd.title = 'On the critical path' }
+
+  const etaTd = el('td', 'mono')
+  const etaDate = r.etaPinned ? r.constraintDate : r.end
+  const etaBtn = el('button', 'chip' + (etaDate ? '' : ' blank'), etaDate ?? '—')
+  etaBtn.title = r.etaPinned
+    ? 'ETA is the Jira due date. Edit it to push a new due date.'
+    : etaDate
+      ? 'No due date in Jira. This ETA comes from the predecessor and duration.'
+      : 'No Jira due date. Add a predecessor and a duration, or set an ETA.'
+  etaBtn.onclick = () => etaModal(r)
+  etaTd.append(etaBtn)
+  tr.append(etaTd)
 
   const pv = r.values?.priority?.value
   const pt = el('td'); const pbtn = el('button', 'chip' + (pv ? '' : ' blank'), pv ? `${PRI_ICON[pv] ? PRI_ICON[pv] + ' ' : ''}${pv}` : '—')
@@ -1064,13 +1143,123 @@ function pickOne(anchor, title, options, current, apply) {
     p.append(c)
   })
 }
-function pickUser(anchor, r, key) {
-  pickOne(anchor, key === 'owner' ? 'Owner' : key, S.boot.people.map((p) => [p.username, p.display_name]),
-    r.values?.[key]?.name,
-    async (v) => {
-      const u = S.boot.people.find((p) => p.username === v)
-      await setCell(r, key, u ? { name: u.username, displayName: u.display_name } : null)
+function knownOwners() {
+  const byName = new Map()
+  const add = (name, displayName) => {
+    if (!name) return
+    if (!byName.has(name)) byName.set(name, displayName || name)
+  }
+  for (const p of S.boot?.people ?? []) add(p.username, p.display_name)
+  for (const list of Object.values(S.sheetRows ?? {})) {
+    for (const r of list) add(r.values?.owner?.name, r.values?.owner?.displayName)
+  }
+  return [...byName.entries()]
+    .map(([name, displayName]) => ({ name, displayName }))
+    .sort((a, b) => a.displayName.localeCompare(b.displayName))
+}
+
+function sheetFilterBar(shown, total, rows) {
+  const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
+  const owners = knownOwners()
+  const labels = [...new Set(rows.flatMap((r) => r.labels ?? []))].sort()
+  const mk = (kind, label, options, keyOf, labelOf) => {
+    const sel = S.filters[kind]
+    const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
+    b.setAttribute('aria-pressed', String(sel.size > 0))
+    b.onclick = (e) => popover(e.currentTarget, (p, close) => {
+      p.append(el('div', 'hd', label))
+      const q = el('input'); q.placeholder = `Find ${label.toLowerCase()}`
+      q.style.cssText = 'width:100%;margin:2px 0 6px'
+      p.append(q)
+      const box = el('div')
+      p.append(box)
+      const paint = () => {
+        box.innerHTML = ''
+        const needle = q.value.trim().toLowerCase()
+        const list = options.filter((o) => !needle || labelOf(o).toLowerCase().includes(needle) || String(keyOf(o)).toLowerCase().includes(needle))
+        if (!list.length) box.append(el('div', 'hd', 'No matches'))
+        for (const o of list) {
+          const k = keyOf(o)
+          const btn = el('button')
+          btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
+          btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('sheet') }
+          box.append(btn)
+        }
+      }
+      q.oninput = paint
+      paint()
+      if (sel.size) {
+        p.append(el('div', 'sep'))
+        const c = el('button', null, 'Clear')
+        c.onclick = () => { sel.clear(); close(); go('sheet') }
+        p.append(c)
+      }
     })
+    bar.append(b)
+  }
+  mk('owners', 'Owner', owners, (p) => p.name, (p) => p.displayName)
+  mk('labels', 'Labels', labels.map((name) => ({ name })), (l) => l.name, (l) => l.name)
+  bar.append(el('span', null, `${shown} of ${total} FEATs and tasks`))
+  if (S.filters.owners.size || S.filters.labels.size) {
+    const c = el('button', 'tb', 'clear')
+    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); go('sheet') }
+    bar.append(c)
+  }
+}
+
+function pickUser(anchor, r, key) {
+  popover(anchor, async (p, close) => {
+    p.append(el('div', 'hd', key === 'owner' ? 'Change owner' : key))
+    const q = el('input'); q.placeholder = 'Search all owners'
+    q.style.cssText = 'width:100%;margin:2px 0 6px'
+    const box = el('div')
+    p.append(q, box)
+    let users = knownOwners()
+    const merge = (remote) => {
+      const seen = new Set()
+      const next = []
+      for (const u of [...knownOwners(), ...(remote ?? [])]) {
+        if (!u.name || seen.has(u.name)) continue
+        seen.add(u.name)
+        next.push({ name: u.name, displayName: u.displayName || u.name })
+      }
+      next.sort((a, b) => a.displayName.localeCompare(b.displayName))
+      return next
+    }
+    const paint = () => {
+      box.innerHTML = ''
+      if (!users.length) box.append(el('div', 'hd', 'No owners'))
+      for (const u of users) {
+        const b = el('button', null, u.displayName)
+        if (u.name === r.values?.[key]?.name) b.append(el('span', null, '✓'))
+        b.title = u.name
+        b.onclick = async () => {
+          close()
+          await setCell(r, key, { name: u.name, displayName: u.displayName })
+        }
+        box.append(b)
+      }
+    }
+    paint()
+    let timer
+    q.oninput = () => {
+      clearTimeout(timer)
+      timer = setTimeout(async () => {
+        const needle = q.value.trim().toLowerCase()
+        let remote = []
+        try { remote = (await api('/api/jira/users?q=' + encodeURIComponent(q.value.trim()))).users ?? [] } catch { remote = [] }
+        users = merge(remote).filter((u) => !needle || u.displayName.toLowerCase().includes(needle) || u.name.toLowerCase().includes(needle))
+        paint()
+      }, 200)
+    }
+    try { users = merge((await api('/api/jira/users?q=')).users) } catch { /* keep the owners already on the sheet */ }
+    paint()
+    p.append(el('div', 'sep'))
+    const c = el('button', null, 'Clear')
+    c.onclick = async () => { close(); await setCell(r, key, null) }
+    p.append(c)
+    q.focus()
+  })
 }
 function pickKpi(anchor, r) {
   const cur = new Set((r.values?.kpi_alignment ?? []).map((x) => x.id))
@@ -1184,11 +1373,14 @@ async function setCell(r, key, value, quiet) {
 /* ---------- stage / commit / blocked ---------- */
 function stageMenu(anchor, r) {
   popover(anchor, (p, close) => {
-    p.append(el('div', 'hd', 'Stage'))
-    for (const s of STAGES) {
-      const b = el('button'); b.append(stageChip(s, false, false))
-      if (s === r.stage) b.append(el('span', null, '✓'))
-      b.onclick = async () => { close(); await setStage(r, s) }
+    p.append(el('div', 'hd', 'Jira status'))
+    const choices = [...JIRA_STATUSES]
+    const current = jiraStatusLabel(r.stage, r.statusName)
+    if (current && !choices.some(([name]) => name === current)) choices.unshift([current, r.stage])
+    for (const [name, stage] of choices) {
+      const b = el('button'); b.append(stageChip(stage, false, false, name))
+      if (name === current) b.append(el('span', null, '✓'))
+      b.onclick = async () => { close(); await setStage(r, stage, name) }
       p.append(b)
     }
     p.append(el('div', 'sep'))
@@ -1201,23 +1393,23 @@ function stageMenu(anchor, r) {
     p.append(bl)
   })
 }
-async function setStage(r, stage) {
+async function setStage(r, stage, statusName) {
   if (stage === 'done' && r.level !== 'epic') {
     const links = r.values?.links ?? []
     const hasCode = links.some((l) => ['commit', 'pr', 'gerrit'].includes(l.type))
     if (!hasCode) {
       const gate = await api(`/api/rows/${r.id}/close-gate`).catch(() => ({ pass: false, rules: [] }))
-      return doneDialog(r, gate)
+      return doneDialog(r, gate, statusName || 'Resolved')
     }
   }
-  return doStage(r, stage)
+  return doStage(r, stage, false, statusName)
 }
 
-async function doStage(r, stage, override) {
+async function doStage(r, stage, override, statusName) {
   try {
-    const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage, override } })
+    const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage, override, statusName } })
     if (res.spawn?.templates?.length) await spawnFlow(r, res.spawn.templates)
-    else toast(`${r.issueKey ?? r.summary} → ${STAGE_LABEL[stage]}`)
+    else toast(`${r.issueKey ?? r.summary} → ${statusName || jiraStatusLabel(stage)}`)
     await refresh()
     // A filter can hide the row we just moved; point at it rather than leaving
     // the user hunting.
@@ -1267,7 +1459,7 @@ async function cycleCommit(r, nextOverride) {
  * hand. Rows that already carry a code link (a merged commit attached by the
  * git parser, a PR, a Gerrit change) skip this entirely.
  */
-function doneDialog(r, gate) {
+function doneDialog(r, gate, statusName) {
   modal((m, close) => {
     m.append(el('h3', null, 'Mark as Done'))
     m.append(el('div', 'step', `${rowName(r)} — attach the GitHub link for this work.`))
@@ -1300,7 +1492,7 @@ function doneDialog(r, gate) {
     skip.title = gate.pass
       ? 'The gate passes on other evidence'
       : 'In a connected deployment the override reason is posted to Jira as a comment'
-    skip.onclick = async () => { close(); await doStage(r, 'done', !gate.pass) }
+    skip.onclick = async () => { close(); await doStage(r, 'done', !gate.pass, statusName || 'Resolved') }
     const y = el('button', 'tb primary', 'Add link & mark Done')
     y.onclick = async () => {
       const u = url.value.trim()
@@ -1308,7 +1500,7 @@ function doneDialog(r, gate) {
       try {
         await api(`/api/rows/${r.id}/links`, { method: 'POST', body: { type: sel.value, url: u } })
         close()
-        await doStage(r, 'done')
+        await doStage(r, 'done', false, statusName || 'Resolved')
       } catch (e) { note.className = 'note err'; note.textContent = e.message }
     }
     a.append(c, skip, y); m.append(a)
@@ -1609,6 +1801,35 @@ function editDescription(r) {
     const y = el('button', 'tb primary', 'Save')
     y.onclick = async () => { close(); await guard(() => api(`/api/rows/${r.id}/text`, { method: 'POST', body: { description: ta.value } }), 'Saved'); await refresh() }
     a.append(c, y); m.append(a)
+  })
+}
+
+function etaModal(r) {
+  modal((m, close) => {
+    m.append(el('h3', null, 'ETA'))
+    m.append(el('div', 'step', r.etaPinned
+      ? `${rowName(r)} — this date is the Jira due date. Saving it pushes that due date.`
+      : `${rowName(r)} — Jira has no due date, so the predecessor and duration decide the ETA until you set one.`))
+    const input = el('input'); input.type = 'date'; input.value = (r.etaPinned ? r.constraintDate : r.eta) ?? ''
+    m.append(el('label', null, 'ETA'), input)
+    const note = el('div', 'note warn', 'Clear the date to let the predecessor and duration decide again. That also clears the Jira due date on the next push.')
+    m.append(note)
+    const a = el('div', 'acts')
+    const c = el('button', 'tb', 'Cancel'); c.onclick = close
+    const clear = el('button', 'tb', 'Clear')
+    clear.onclick = async () => {
+      close()
+      await guard(() => api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body: { eta: null } }), 'ETA cleared')
+      await refresh()
+    }
+    const y = el('button', 'tb primary', 'Save')
+    y.onclick = async () => {
+      if (!input.value) { note.className = 'note err'; note.textContent = 'Pick a date, or use Clear.'; return }
+      close()
+      await guard(() => api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body: { eta: input.value } }), `ETA ${input.value}`)
+      await refresh()
+    }
+    a.append(c, clear, y); m.append(a)
   })
 }
 
@@ -2007,7 +2228,7 @@ function pushDialog(target) {
     const note = el('div', 'note warn')
     note.textContent = S.boot.demo
       ? 'Demo mode: there is no Jira instance. This marks the pending changes as pushed and assigns placeholder keys so you can see the state transition — it sends nothing.'
-      : 'Sends your edits to Jira: summary, description, assignee, priority, labels, due date, and status.'
+      : 'Sends your edits to Jira: summary, description, assignee, priority, labels, ETA (due date), and status.'
     m.append(note)
     const jrow = el('div', 'inline')
     const pv = el('button', 'tb', '{ } Preview Jira JSON')

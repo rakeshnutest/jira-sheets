@@ -10,7 +10,7 @@ import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
 import { jiraReady, pullIssues, pushFields } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
-import { jira, errDetail } from '../jira/client.ts'
+import { jira, errDetail, request } from '../jira/client.ts'
 import { epicCreateForm, searchEpics } from '../jira/epicform.ts'
 import { pullEpicTree } from '../jira/epictree.ts'
 import { requiredFieldsFor } from '../jira/compile.ts'
@@ -742,6 +742,27 @@ export function registerMutate(app: FastifyInstance) {
       if (code === 404 || code === 409) {
         return reply.code(code).send({ error: { code: code === 404 ? 'not_found' : 'no_key', message: (e as Error).message } })
       }
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.get<{ Querystring: { q?: string } }>('/api/jira/users', async (req, reply) => {
+    if (!status().configured) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to load owners.' } })
+    }
+    const project = get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key
+    const q = (req.query.q ?? '').trim()
+    try {
+      const page = await request<Array<{ name?: string; displayName?: string; active?: boolean }>>('/user/assignable/search', {
+        query: { project: project ?? '', username: q, maxResults: q ? 100 : 200 },
+      })
+      const users = (page ?? [])
+        .filter((u) => u.name && u.active !== false)
+        .map((u) => ({ name: u.name as string, displayName: u.displayName || u.name as string }))
+      return { users }
+    } catch (e) {
       return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
     }
   })

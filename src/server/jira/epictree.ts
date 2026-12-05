@@ -145,13 +145,12 @@ export async function pullEpicTree(epicRowId: number): Promise<{
         if (existing.sync_state === 'synced') {
           run(
             `UPDATE row SET level=?, summary=?, description=?, stage=?, status_name=?, status_category=?,
-               duration=NULL, computed_start=?, computed_end=?, schedule_mode=?, constraint_kind=?, constraint_date=?,
-               is_milestone=?, remote_updated_at=?, updated_at=?
+               remote_updated_at=?, updated_at=?
              WHERE id=?`,
             level, summary, description, stage, statusName, cat,
-            dates.start, dates.end, dates.mode, dates.kind, dates.date, dates.milestone,
             Number.isFinite(remoteAt) ? remoteAt : null, now(), existing.id,
           )
+          applyJiraDates(existing.id, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, statusName)
           mirrorFields(existing.id, wb, issue)
         }
         rowId = existing.id
@@ -193,6 +192,34 @@ export async function pullEpicTree(epicRowId: number): Promise<{
   })
   try { recompute(wb) } catch { /* undated rows stay undated; a schedule miss does not drop the pull */ }
   return { created, updated, feats, tasks, bugs, subtasks }
+}
+
+/**
+ * A Jira due date (or the resolution day of a finished issue) is the ETA.
+ * When Jira has no date, a row that was pinned to an old due date is released
+ * so predecessor and duration can schedule it. A row already scheduled that
+ * way is left alone.
+ */
+export function applyJiraDates(rowId: number, due: string | null, resolved: string | null, statusName: string | null) {
+  const stage = stageFromStatus(statusName ?? undefined) ?? 'to_start'
+  const day = (due ?? '').slice(0, 10) || (stage === 'done' ? (resolved ?? '').slice(0, 10) : '')
+  if (day) {
+    run(
+      `UPDATE row SET computed_start=?, computed_end=?, schedule_mode='manual', constraint_kind='fixed',
+         constraint_date=?, is_milestone=1 WHERE id=?`,
+      day, day, day, rowId,
+    )
+    return
+  }
+  const cur = get<{ duration: number | null; schedule_mode: string }>(
+    'SELECT duration, schedule_mode FROM row WHERE id=?', rowId,
+  )
+  if (!cur || cur.schedule_mode !== 'manual') return
+  run(
+    `UPDATE row SET schedule_mode='auto', constraint_kind='asap', constraint_date=NULL,
+       is_milestone=0, computed_start=NULL, computed_end=NULL WHERE id=?`,
+    rowId,
+  )
 }
 
 /** Due date wins. A resolution date is the end for a finished issue. Otherwise the row stays undated. */

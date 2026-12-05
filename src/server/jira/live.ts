@@ -10,6 +10,8 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { status } from './credential.ts'
 import { credsFromDb } from './client.ts'
 import { replayGroups, mergePull, type GroupReport, type Transport } from './apply.ts'
+import { applyJiraDates } from './epictree.ts'
+import { recompute } from '../schedule.ts'
 import type { JiraOp } from './compile.ts'
 
 export function jiraReady(): boolean {
@@ -126,6 +128,8 @@ type Issue = {
     labels?: string[]
     updated?: string
     status?: { name?: string }
+    duedate?: string | null
+    resolutiondate?: string | null
     comment?: { comments?: Array<{ id: string; body: string; created: string; author?: { name?: string; displayName?: string } }> }
   }
 }
@@ -150,7 +154,7 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
     ).map((d) => d.key)
     const res = await transport({
       method: 'GET',
-      path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}?fields=summary,description,labels,status,updated,comment`,
+      path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}?fields=summary,description,labels,status,duedate,resolutiondate,updated,comment`,
     })
     if (res.status < 200 || res.status >= 300) {
       errors.push({ rowId, error: `Jira GET ${row.issue_key} → ${res.status}` })
@@ -187,9 +191,11 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
       if (merged.description !== undefined) run('UPDATE row SET description=?, updated_at=? WHERE id=?', merged.description, now(), rowId)
       if (merged.stage) {
         const cat = merged.stage === 'to_start' ? 'new' : merged.stage === 'done' || merged.stage.endsWith('done') ? 'done' : 'indeterminate'
+        const remoteStatus = (issue.fields?.status?.name ?? '').trim()
         run('UPDATE row SET stage=?, status_name=?, status_category=?, updated_at=? WHERE id=?',
-          merged.stage, merged.stage.replace(/_/g, ' '), cat, now(), rowId)
+          merged.stage, remoteStatus || merged.stage.replace(/_/g, ' '), cat, now(), rowId)
       }
+      applyJiraDates(rowId, issue.fields?.duedate ?? null, issue.fields?.resolutiondate ?? null, issue.fields?.status?.name ?? null)
       if (merged.labels) {
         for (const name of merged.labels) {
           run('INSERT INTO row_label (row_id, name) VALUES (?,?) ON CONFLICT(row_id, name) DO NOTHING', rowId, name)
@@ -212,6 +218,16 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
     })
     if (merged.skipped.length) skipped.push({ rowId, fields: merged.skipped })
     pulled++
+  }
+  const books = new Set<number>()
+  for (const rowId of rowIds) {
+    const wb = get<{ workbook_id: number }>(
+      'SELECT s.workbook_id FROM row r JOIN sheet s ON s.id=r.sheet_id WHERE r.id=?', rowId,
+    )
+    if (wb) books.add(wb.workbook_id)
+  }
+  for (const id of books) {
+    try { recompute(id) } catch { /* an undated row stays undated */ }
   }
   return { pulled, skipped, errors }
 }
@@ -244,9 +260,11 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
     const row = get<{
       id: number; issue_key: string; summary: string; description: string | null
       stage: string | null; status_name: string | null
-      computed_end: string | null; schedule_mode: string | null; constraint_date: string | null
+      computed_end: string | null; schedule_mode: string | null
+      constraint_kind: string | null; constraint_date: string | null
     }>(
-      `SELECT id, issue_key, summary, description, stage, status_name, computed_end, schedule_mode, constraint_date
+      `SELECT id, issue_key, summary, description, stage, status_name, computed_end, schedule_mode,
+              constraint_kind, constraint_date
          FROM row WHERE id=? AND issue_key IS NOT NULL AND deleted_at IS NULL`,
       rowId,
     )
@@ -273,6 +291,7 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
       if (name) fields.priority = { name }
     }
     if (row.schedule_mode === 'manual' && row.computed_end) fields.duedate = row.computed_end
+    else if (row.schedule_mode === 'auto' && row.constraint_kind === 'fixed' && !row.constraint_date) fields.duedate = null
     const put = await transport({ method: 'PUT', path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}`, body: { fields } })
     if (put.status < 200 || put.status >= 300) {
       errors.push({ rowId, error: `Jira PUT ${row.issue_key} → ${put.status}` })
@@ -309,6 +328,7 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
     }
     tx(() => {
       run('UPDATE cell SET dirty=0, remote_value=value WHERE row_id=?', rowId)
+      if (fields.duedate === null) run(`UPDATE row SET constraint_kind='asap' WHERE id=?`, rowId)
       run(`UPDATE row SET sync_state='synced', sync_error=NULL, remote_updated_at=?, updated_at=? WHERE id=?`, now(), now(), rowId)
     })
     pushed++

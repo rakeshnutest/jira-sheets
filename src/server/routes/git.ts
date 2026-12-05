@@ -320,22 +320,20 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
   }
 }
 
-/** Scheduler: one timer, parses whatever is due. Survives nothing — it is
- *  rebuilt on boot, which is the right behaviour for an in-process schedule. */
-export function startGitScheduler() {
-  setInterval(async () => {
-    const due = all<{ id: number; owner: string; name: string }>(
-      'SELECT id, owner, name FROM git_repo WHERE next_parse_at IS NOT NULL AND next_parse_at <= ?', now(),
-    )
-    for (const r of due) {
-      try {
-        const res = await parseRepo(r.id)
-        log.info('git scheduled parse', { repo: `${r.owner}/${r.name}`, ...res })
-      } catch (e) {
-        log.warn('git scheduled parse failed', { repo: `${r.owner}/${r.name}`, err: String((e as Error).message) })
-      }
+/** Parse every repo whose next_parse_at has passed. The git worker calls this. */
+export async function parseDueRepos(): Promise<number> {
+  const due = all<{ id: number; owner: string; name: string }>(
+    'SELECT id, owner, name FROM git_repo WHERE next_parse_at IS NOT NULL AND next_parse_at <= ?', now(),
+  )
+  for (const r of due) {
+    try {
+      const res = await parseRepo(r.id)
+      log.info('git scheduled parse', { repo: `${r.owner}/${r.name}`, ...res })
+    } catch (e) {
+      log.warn('git scheduled parse failed', { repo: `${r.owner}/${r.name}`, err: String((e as Error).message) })
     }
-  }, 60_000)
+  }
+  return due.length
 }
 
 /* ---- routes ---------------------------------------------------------------- */

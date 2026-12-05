@@ -12,7 +12,8 @@ import { hashPassword } from './crypto/envelope.ts'
 import { registerHealth } from './routes/health.ts'
 import { registerSetup, adminConfigured, putSetting } from './routes/setup.ts'
 import { registerAdmin, requireAdmin, seedAdminLogin } from './routes/admin.ts'
-import { registerGit, startGitScheduler, bootstrapGitToken } from './routes/git.ts'
+import { registerGit, bootstrapGitToken } from './routes/git.ts'
+import { startWorkers, stopWorkers } from './workers.ts'
 import { registerStatic } from './routes/static.ts'
 import { registerDemo } from './routes/demo.ts'
 import { registerData } from './routes/data.ts'
@@ -130,10 +131,11 @@ async function main() {
     log.warn(`${todo} Jira ids are still unresolved — run \`npm run jira:doctor\` or use the admin dashboard`)
   }
 
-  startGitScheduler()
+  startWorkers()
 
   const shutdown = async (sig: string) => {
     log.info('shutting down', { signal: sig })
+    stopWorkers()
     try { await app.close() } finally { close() }
     process.exit(0)
   }

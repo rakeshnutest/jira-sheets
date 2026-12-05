@@ -19,6 +19,28 @@ export function jiraReady(): boolean {
   return s.configured && s.verifiedAt != null
 }
 
+/** Rows a live push should send. `whereSql` is an internal predicate on `r`, not user text. */
+export function pendingPushIds(whereSql = '1=1', args: unknown[] = []): number[] {
+  return all<{ id: number }>(
+    `SELECT DISTINCT r.id FROM row r
+       LEFT JOIN cell c ON c.row_id = r.id AND c.dirty = 1
+      WHERE ${whereSql} AND r.deleted_at IS NULL AND r.issue_key IS NOT NULL
+        AND (
+          c.row_id IS NOT NULL
+          OR r.sync_state = 'local'
+          OR EXISTS (
+            SELECT 1 FROM cell cx
+            JOIN field_def fx ON fx.id = cx.field_id
+            WHERE cx.row_id = r.id AND fx.key = 'co_owner' AND cx.value IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM comment cm WHERE cm.row_id = r.id AND instr(cm.body, 'Co-owner:') > 0
+              )
+          )
+        )`,
+    ...args,
+  ).map((r) => r.id)
+}
+
 function authHeader(): string {
   const c = credsFromDb()
   if (c.authKind === 'basic') {

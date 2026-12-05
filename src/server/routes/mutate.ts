@@ -8,7 +8,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute } from '../schedule.ts'
 import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
-import { jiraReady, pullIssues, pushFields } from '../jira/live.ts'
+import { jiraReady, pendingPushIds, pullIssues, pushFields } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
 import { jira, errDetail, request } from '../jira/client.ts'
 import { epicCreateForm, searchEpics } from '../jira/epicform.ts'
@@ -1022,24 +1022,7 @@ export function registerMutate(app: FastifyInstance) {
       if (!jiraReady()) {
         return { ok: false, pending: rows.length, note: 'Connect Jira before pushing.' }
       }
-      const pending = all<{ id: number }>(
-        `SELECT DISTINCT r.id FROM row r
-           LEFT JOIN cell c ON c.row_id = r.id AND c.dirty = 1
-          WHERE ${where.sql} AND r.deleted_at IS NULL AND r.issue_key IS NOT NULL
-            AND (
-              c.row_id IS NOT NULL
-              OR r.sync_state = 'local'
-              OR EXISTS (
-                SELECT 1 FROM cell cx
-                JOIN field_def fx ON fx.id = cx.field_id
-                WHERE cx.row_id = r.id AND fx.key = 'co_owner' AND cx.value IS NOT NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM comment cm WHERE cm.row_id = r.id AND instr(cm.body, 'Co-owner:') > 0
-                  )
-              )
-            )`,
-        ...where.args,
-      ).map((r) => r.id)
+      const pending = pendingPushIds(where.sql, where.args)
       if (!pending.length) return { ok: true, live: true, pushed: 0, failed: 0, note: 'Nothing pending to send.' }
       const result = await pushFields(pending)
       return { ok: result.failed === 0, live: true, ...result }

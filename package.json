@@ -8,8 +8,10 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "dev": "node --no-warnings=ExperimentalWarning --experimental-strip-types --watch src/server/index.ts",
-    "start": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/index.ts",
+    "dev": "CHIA_WORKERS=1 node --no-warnings=ExperimentalWarning --experimental-strip-types --watch src/server/index.ts",
+    "start": "CHIA_WORKERS=1 node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/index.ts",
+    "sync:jira": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/sync/jira.ts",
+    "sync:git": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/sync/git.ts",
     "migrate": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/server/db/migrate.ts",
     "jira:doctor": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/cli/doctor.ts",
     "backup": "node --no-warnings=ExperimentalWarning --experimental-strip-types src/cli/backup.ts",

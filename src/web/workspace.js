@@ -1224,8 +1224,16 @@ function rowTr(r, rows, custom = []) {
   }
 
   const pu = el('td')
-  if (r.dirty) { const b = el('button', 'badge', `⇧${r.dirty}`); b.title = `${r.dirty} unpushed field changes`; b.onclick = () => pushDialog({ rowId: r.id, label: rowName(r) }); pu.append(b) }
-  else if (!r.issueKey) { const b = el('button', 'tb', '⟳ Create'); b.style.padding = '1px 6px'; b.onclick = () => pushDialog({ rowId: r.id, label: rowName(r) }); pu.append(b) }
+  if (r.syncState === 'local' || r.dirty) {
+    const b = el('button', 'badge', 'Jira pending')
+    b.title = r.syncError
+      ? r.syncError
+      : r.dirty
+        ? `${r.dirty} field change${r.dirty === 1 ? '' : 's'} waiting to reach Jira`
+        : 'This change is waiting to reach Jira'
+    b.onclick = () => pushDialog({ rowId: r.id, label: rowName(r) })
+    pu.append(b)
+  } else if (!r.issueKey) { const b = el('button', 'tb', '⟳ Create'); b.style.padding = '1px 6px'; b.onclick = () => pushDialog({ rowId: r.id, label: rowName(r) }); pu.append(b) }
   tr.append(pu)
 
   const mn = el('td'); const mb = el('button', 'rowmenu', '⋮')
@@ -1675,7 +1683,7 @@ async function doStage(r, stage, override, statusName) {
   try {
     const res = await api(`/api/rows/${r.id}/stage`, { method: 'POST', body: { stage, override, statusName } })
     if (res.spawn?.templates?.length) await spawnFlow(r, res.spawn.templates)
-    else toast(`${r.issueKey ?? r.summary} → ${statusName || jiraStatusLabel(stage)}`)
+    else toast(`${r.issueKey ?? r.summary} → ${statusName || jiraStatusLabel(stage)} · Jira pending`)
     await refresh()
     // A filter can hide the row we just moved; point at it rather than leaving
     // the user hunting.
@@ -1864,7 +1872,7 @@ function rowMenu(anchor, r, rows) {
       { id: 'automation', summary: `[Automation] ${r.summary}`, owner: r.values?.reviewer?.displayName ?? null },
     ]), { disabled: r.level === 'epic' })
     p.append(el('div', 'sep'))
-    add(`⇧ Push to Jira${r.dirty ? ` (${r.dirty} pending)` : ''}`, () => pushDialog({ rowId: r.id, label: rowName(r) }))
+    add(`⇧ Push to Jira${(r.dirty || r.syncState === 'local') ? ' (Jira pending)' : ''}`, () => pushDialog({ rowId: r.id, label: rowName(r) }))
     add('⇣ Pull from Jira', () => pullDialog({ sheetId: r.sheetId, label: rowName(r) }))
     add('Delete row…', () => {
       const kids = rows.filter((x) => x.parentId === r.id).length
@@ -2464,7 +2472,7 @@ function standupModal(sheet, rows, scopeLabel) {
       close()
       modal((m2, c2) => {
         m2.append(el('h3', null, `Delete ${total} comments?`))
-        m2.append(el('div', 'note err', 'This deletes the comment text locally. Jira keeps its own copies, so a refresh would pull them back. If you only want the standup markers reset, use Clear status instead.'))
+        m2.append(el('div', 'note err', 'This deletes the comments here and in Jira. If you only want the standup markers reset, use Clear status instead.'))
         const a2 = el('div', 'acts')
         const x2 = el('button', 'tb', 'Cancel'); x2.onclick = () => { c2(); standupModal(sheet, rows) }
         const y2 = el('button', 'tb', 'Delete them')
@@ -2957,6 +2965,12 @@ function cardFor(r) {
     const more = el('span', 'chip', `+${shownLabels.length - 2}`)
     more.title = shownLabels.slice(2).join(', ')
     row.append(more)
+  }
+  if (r.syncState === 'local' || r.dirty) {
+    const pend = el('button', 'chip', 'Jira pending')
+    pend.title = r.syncError || 'Sending this change to Jira'
+    pend.onclick = (e) => { e.stopPropagation(); pushDialog({ rowId: r.id, label: rowName(r) }) }
+    row.append(pend)
   }
   if ((r.values?.links ?? []).length) {
     const lk = el('button', 'chip', `🔗${r.values.links.length}`)

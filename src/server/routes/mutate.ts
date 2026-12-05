@@ -8,7 +8,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute } from '../schedule.ts'
 import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
-import { jiraReady, pendingPushIds, pullIssues, pushFields } from '../jira/live.ts'
+import { deleteLinkComments, deleteStoredComments, jiraReady, pendingPushIds, pullIssues, pushFields, pushRowSoon } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
 import { jira, errDetail, request } from '../jira/client.ts'
 import { epicCreateForm, nextReleases, searchEpics } from '../jira/epicform.ts'
@@ -191,6 +191,7 @@ export function registerMutate(app: FastifyInstance) {
         run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), succRowId)
       })
       const res = reschedule(succ.sheet_id)
+      pushRowSoon(succRowId)
       return { ok: true, crossSheet: !!crossSheet, scheduled: res?.updated ?? 0, cycles: res?.cycles ?? [] }
     },
   )
@@ -207,6 +208,7 @@ export function registerMutate(app: FastifyInstance) {
     )
     run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), d.succ_row_id)
     const res = reschedule(sheet.sheet_id)
+    pushRowSoon(d.succ_row_id)
     return { ok: true, scheduled: res?.updated ?? 0 }
   })
 
@@ -406,6 +408,7 @@ export function registerMutate(app: FastifyInstance) {
       rowId, fid, json, now(),
     )
     run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), rowId)
+    pushRowSoon(rowId)
     return { ok: true, cleared: json === null }
   })
 
@@ -434,6 +437,7 @@ export function registerMutate(app: FastifyInstance) {
         }
         run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), id)
       })
+      pushRowSoon(id)
       return {
         ok: true,
         labels: all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', id).map((x) => x.name),
@@ -466,6 +470,8 @@ export function registerMutate(app: FastifyInstance) {
          ON CONFLICT(row_id,field_id) DO UPDATE SET value=excluded.value, dirty=1, updated_at=excluded.updated_at`,
         id, fid, JSON.stringify(list), now(),
       )
+      run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), id)
+      pushRowSoon(id)
       return { ok: true, links: list }
     },
   )
@@ -476,10 +482,20 @@ export function registerMutate(app: FastifyInstance) {
     if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
     const fid = fieldId(workbookOf(r.sheet_id), 'links')!
     const cur = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', id, fid)
-    const list = (cur?.value ? (JSON.parse(cur.value) as Array<Record<string, unknown>>) : [])
-      .filter((l) => l['url'] !== req.body?.url)
+    const current = cur?.value ? (JSON.parse(cur.value) as Array<Record<string, unknown>>) : []
+    const removed = current.find((l) => l['url'] === req.body?.url)
+    const list = current.filter((l) => l['url'] !== req.body?.url)
+    if (removed) {
+      await deleteLinkComments(id, {
+        type: typeof removed['type'] === 'string' ? removed['type'] : 'other',
+        url: String(removed['url'] ?? ''),
+        title: typeof removed['title'] === 'string' ? removed['title'] : undefined,
+      })
+    }
     run('UPDATE cell SET value=?, dirty=1, updated_at=? WHERE row_id=? AND field_id=?',
       list.length ? JSON.stringify(list) : null, now(), id, fid)
+    run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), id)
+    pushRowSoon(id)
     return { ok: true, links: list }
   })
 
@@ -515,13 +531,15 @@ export function registerMutate(app: FastifyInstance) {
         cred.jiraDisplayName ?? cred.jiraName ?? 'Service account (no Jira connected)',
         body, now(), now(),
       )
+      run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), id)
+      pushRowSoon(id)
       return { ok: true }
     },
   )
 
   app.delete<{ Params: { id: string } }>('/api/comments/:id', async (req) => {
-    run('DELETE FROM comment WHERE id=?', Number(req.params.id))
-    return { ok: true }
+    const result = await deleteStoredComments('c.id=?', [Number(req.params.id)])
+    return { ok: result.failed === 0, ...result }
   })
 
   /**
@@ -555,26 +573,20 @@ export function registerMutate(app: FastifyInstance) {
     return { ok: true, sheets: sheets.length, kept }
   })
 
-  /** Clear every comment on a row. Local only — nothing is deleted in Jira. */
+  /** Clear every comment on a row, including the copies already posted to Jira. */
   app.delete<{ Params: { id: string } }>('/api/rows/:id/comments', async (req, reply) => {
     const id = Number(req.params.id)
     if (!get('SELECT 1 FROM row WHERE id=?', id)) {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
     }
-    const n = get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', id)?.n ?? 0
-    const synced = get<{ n: number }>(
-      'SELECT COUNT(*) n FROM comment WHERE row_id=? AND jira_comment_id IS NOT NULL', id,
-    )?.n ?? 0
-    tx(() => {
-      run('DELETE FROM comment WHERE row_id=?', id)
-      run('INSERT INTO audit_log (action,object_type,object_id,before,at) VALUES (?,?,?,?,?)',
-        'comments.clear', 'row', String(id), JSON.stringify({ removed: n, synced }), now())
-    })
+    const result = await deleteStoredComments('c.row_id=?', [id])
+    run('INSERT INTO audit_log (action,object_type,object_id,before,at) VALUES (?,?,?,?,?)',
+      'comments.clear', 'row', String(id), JSON.stringify(result), now())
     return {
-      ok: true, removed: n, syncedRemoved: synced,
-      note: synced
-        ? `${n} removed locally. ${synced} of them exist in Jira and are untouched there — a refresh will pull them back.`
-        : `${n} removed.`,
+      ok: result.failed === 0, ...result,
+      note: result.failed
+        ? `${result.removed} removed. ${result.failed} could not be deleted in Jira and are still here.`
+        : `${result.removed} removed in Chia and in Jira.`,
     }
   })
 
@@ -584,13 +596,10 @@ export function registerMutate(app: FastifyInstance) {
     if (!get('SELECT 1 FROM sheet WHERE id=?', id)) {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such sheet' } })
     }
-    const n = get<{ n: number }>(
-      'SELECT COUNT(*) n FROM comment c JOIN row r ON r.id=c.row_id WHERE r.sheet_id=?', id,
-    )?.n ?? 0
-    run('DELETE FROM comment WHERE row_id IN (SELECT id FROM row WHERE sheet_id=?)', id)
+    const result = await deleteStoredComments('r.sheet_id=?', [id])
     run('INSERT INTO audit_log (action,object_type,object_id,before,at) VALUES (?,?,?,?,?)',
-      'comments.clear.sheet', 'sheet', String(id), JSON.stringify({ removed: n }), now())
-    return { ok: true, removed: n }
+      'comments.clear.sheet', 'sheet', String(id), JSON.stringify(result), now())
+    return { ok: result.failed === 0, ...result }
   })
 
   /* ---------------- spawn: actually create the rows (§7.6) ---------------- */

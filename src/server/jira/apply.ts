@@ -272,8 +272,9 @@ export function mergePull(local: PullLocal, remote: PullRemote): PullMerge {
   if (remote.labels) {
     if (local.dirtyFields.includes('labels')) skipped.push('labels')
     else {
-      const merged = [...new Set([...local.labels, ...remote.labels])]
-      if (merged.length !== local.labels.length) out.labels = merged
+      const same = remote.labels.length === local.labels.length
+        && remote.labels.every((l) => local.labels.includes(l))
+      if (!same) out.labels = [...remote.labels]
     }
   }
   const stage = stageFromStatus(remote.statusName)

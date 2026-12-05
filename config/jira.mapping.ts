@@ -57,7 +57,7 @@ export const MAPPING_BY_LEVEL: Record<'epic' | 'feat' | 'task' | 'subtask', Mapp
     {
       chia: 'links', linkType: 'design',
       to: { kind: 'comment', template: 'Design doc / PRD: {url}' },
-      note: 'Epic design docs have no Jira home → PRD comment on the epic. Swap to {kind:"customfield", id:"__TODO_CF_PRD_LINK__"} if the instance has a PRD field.',
+      note: 'Posted as a comment. A custom field is used only when its id is a real customfield_*; an unresolved field falls back to this comment.',
     },
     { chia: 'links', to: { kind: 'comment', template: '{type}: {url} — {title}' } },
     { chia: 'end', to: { kind: 'field', id: 'duedate' }, note: 'rolled up from children' },

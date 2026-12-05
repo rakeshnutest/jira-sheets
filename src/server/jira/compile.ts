@@ -102,6 +102,62 @@ const match = (rules: MappingRule[], chia: string, level: string, linkType?: str
     && (r.linkType === undefined || r.linkType === linkType),
   ) ?? null
 
+const PLACEHOLDER = /__TODO_[A-Z0-9_]+__/
+
+/** A mapped field that cannot be written: the id was never filled in for this Jira. */
+export function fieldUnavailable(id: string | undefined): boolean {
+  return !id || PLACEHOLDER.test(id)
+}
+
+function linkFallback(type: string, slots: Record<string, unknown>): string {
+  const template = type === 'design' ? 'Design doc / PRD: {url}' : '{type}: {url} — {title}'
+  return fill(template, slots)
+}
+
+/**
+ * Where one link actually goes. A comment rule is posted as written. A field
+ * rule is used only when that field exists; otherwise the link is a comment,
+ * because Jira has nowhere else to put it.
+ */
+export function linkDelivery(
+  mapping: MappingRule[],
+  level: string,
+  link: { type?: string; url: string; title?: string },
+): { kind: 'comment'; body: string } | { kind: 'field'; id: string; value: string; comment: string } | { kind: 'skip'; reason: string } | null {
+  const type = link.type || 'other'
+  const slots = { url: link.url, title: link.title || link.url, type }
+  const comment = linkFallback(type, slots)
+  const rule = match(mapping, 'links', level, type)
+  if (!rule) return { kind: 'comment', body: comment }
+  if (rule.to.kind === 'skip') return { kind: 'skip', reason: rule.to.reason }
+  if (rule.to.kind === 'comment') return { kind: 'comment', body: fill(rule.to.template, slots) }
+  if ((rule.to.kind === 'customfield' || rule.to.kind === 'field') && !fieldUnavailable(rule.to.id)) {
+    return { kind: 'field', id: rule.to.id, value: link.url, comment }
+  }
+  return { kind: 'comment', body: comment }
+}
+
+/** The comment body the mapping prescribes, or null when that field is not a comment. */
+export function renderComment(
+  mapping: MappingRule[],
+  level: string,
+  chia: string,
+  slots: Record<string, unknown>,
+  linkType?: string,
+): string | null {
+  if (chia === 'links') {
+    const delivered = linkDelivery(mapping, level, {
+      type: linkType,
+      url: String(slots['url'] ?? ''),
+      title: slots['title'] == null ? undefined : String(slots['title']),
+    })
+    return delivered?.kind === 'comment' ? delivered.body : null
+  }
+  const rule = match(mapping, chia, level, linkType)
+  if (!rule || rule.to.kind !== 'comment') return null
+  return fill(rule.to.template, slots)
+}
+
 /**
  * Which Chia fields are mandatory when creating a row of `level` — from the
  * mapping's `required` flags, unless the runtime override (admin-set, stored
@@ -213,22 +269,23 @@ export function compileRow(input: CompileInput): { ops: JiraOp[]; skipped: SkipR
   const links = (r.values['links'] as Array<{ type: string; url: string; title?: string }> | null) ?? []
   for (const l of links) {
     if (!changed('links')) break
+    const delivered = linkDelivery(mapping, r.level, l)
     const rule = match(mapping, 'links', r.level, l.type)
-    if (!rule) continue
-    if (rule.to.kind === 'skip') { skipped.push({ rowId: r.id, chia: `links(${l.type})`, reason: rule.to.reason }); continue }
-    if (rule.to.kind === 'comment') {
+    if (!delivered) continue
+    if (delivered.kind === 'skip') { skipped.push({ rowId: r.id, chia: `links(${l.type})`, reason: delivered.reason }); continue }
+    if (delivered.kind === 'comment') {
       push({
         op: 'comment', key: r.issueKey, chiaFields: [`links(${l.type})`],
         method: 'POST', path: `${issuePath}/comment`,
-        body: { body: fill(rule.to.template, { url: l.url, title: l.title ?? l.url, type: l.type }) },
-        note: newNote ?? rule.note,
+        body: { body: delivered.body },
+        note: newNote ?? rule?.note ?? 'No Jira field for this link, so it is posted as a comment',
       })
-    } else if (rule.to.kind === 'customfield') {
+    } else {
       push({
         op: 'update', key: r.issueKey, chiaFields: [`links(${l.type})`],
         method: 'PUT', path: issuePath,
-        body: { fields: { [rule.to.id]: l.url } },
-        note: newNote ?? rule.note,
+        body: { fields: { [delivered.id]: delivered.value } },
+        note: newNote ?? rule?.note,
       })
     }
   }

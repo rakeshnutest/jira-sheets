@@ -7,7 +7,7 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute, previewShift, loadCalendar, workingDaysInclusive, hoursPerDaySetting, parse as parseIso, rowEta } from '../schedule.ts'
 import { isDemo } from './demo.ts'
 import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
-import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
+import { applyOps, jiraReady, pullIssues, pushRowSoon } from '../jira/live.ts'
 import { requiredFor } from './mutate.ts'
 import { status } from '../jira/credential.ts'
 import { ensureWorkbook } from '../workbook.ts'
@@ -22,7 +22,7 @@ type RowRec = {
   computed_start: string | null; computed_end: string | null
   total_slack: number | null; on_critical_path: number; schedule_error: string | null
   committed: number | null; spawn_template_id: string | null; bar_color: string | null
-  sync_state: string; pinned: number
+  sync_state: string; sync_error: string | null; pinned: number
 }
 
 const STAGES = ['to_start', 'in_progress', 'done', 'testing_pending', 'testing_done', 'automation_done'] as const
@@ -269,7 +269,7 @@ function hydrate(r: RowRec) {
         dueInDays: dueSoon && etaDay ? daysBetween(t, etaDay) : null,
       }
     })(),
-    syncState: r.sync_state, dirty: dirtyFields.length, dirtyFields,
+    syncState: r.sync_state, syncError: r.sync_error, dirty: dirtyFields.length, dirtyFields,
     feat: r.level === 'feat' ? null : featOfRow(r),
     labels: HC
       ? (HC.labelsByRow.get(r.id) ?? [])
@@ -414,7 +414,12 @@ export function registerData(app: FastifyInstance) {
            FROM row WHERE sheet_id=? AND deleted_at IS NULL AND level NOT IN ('feat','epic')`, s.id,
       )
       const dirty = get<{ n: number }>(
-        'SELECT COUNT(*) n FROM cell c JOIN row r ON r.id=c.row_id WHERE r.sheet_id=? AND c.dirty=1', s.id,
+        `SELECT COUNT(DISTINCT r.id) n FROM row r
+           LEFT JOIN cell c ON c.row_id = r.id AND c.dirty = 1
+          WHERE r.sheet_id=? AND r.deleted_at IS NULL
+            AND (c.row_id IS NOT NULL OR r.sync_state = 'local'
+              OR EXISTS (SELECT 1 FROM comment cm WHERE cm.row_id = r.id AND cm.post_state = 'pending'))`,
+        s.id,
       )?.n ?? 0
       const epic = get<{ stage: string | null }>(
         "SELECT stage FROM row WHERE sheet_id=? AND level='epic' LIMIT 1", s.id,
@@ -481,7 +486,9 @@ export function registerData(app: FastifyInstance) {
         // mode 'label' → the committed label mirrors the flag (§7.5)
         if (stored === 1) run('INSERT INTO row_label (row_id,name) VALUES (?,?) ON CONFLICT DO NOTHING', id, 'committed')
         else run("DELETE FROM row_label WHERE row_id=? AND name='committed'", id)
+        run("UPDATE row SET sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?", now(), id)
       })
+      pushRowSoon(id)
       return { ok: true, committed: stored, op }
     },
   )
@@ -537,6 +544,7 @@ export function registerData(app: FastifyInstance) {
           }
         }
       }
+      pushRowSoon(id)
       return { ok: true, stage, spawn }
     },
   )
@@ -622,6 +630,7 @@ export function registerData(app: FastifyInstance) {
           }
         })
         const res = recompute(wb.workbook_id)
+        pushRowSoon(id)
         const after = get<{ computed_end: string | null; constraint_date: string | null }>(
           'SELECT computed_end, constraint_date FROM row WHERE id=?', id,
         )
@@ -712,6 +721,7 @@ export function registerData(app: FastifyInstance) {
       if (req.body?.description !== undefined) {
         run("UPDATE row SET description=?, sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?", req.body.description, now(), id)
       }
+      pushRowSoon(id)
       return { ok: true }
     },
   )

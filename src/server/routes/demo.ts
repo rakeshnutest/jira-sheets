@@ -26,8 +26,8 @@ const DEFAULT_FIELDS: Array<[string, string, string, string, number, number]> = 
   ['reviewer', 'Reviewer', 'user', '["feat","task"]', 130, 1],
   ['component', 'Component', 'select', '["epic","feat","task","subtask"]', 130, 0],
   ['subcomponent', 'Sub-component', 'select', '["epic","feat","task","subtask"]', 140, 0],
-  ['links', 'Links', 'links', '["feat","task","subtask"]', 90, 0],
-  ['labels', 'Labels', 'labels', '["feat","task","subtask"]', 150, 0],
+  ['links', 'Links', 'links', '["epic","feat","task","subtask"]', 90, 0],
+  ['labels', 'Labels', 'labels', '["epic","feat","task","subtask"]', 150, 0],
 ]
 
 const PEOPLE = [

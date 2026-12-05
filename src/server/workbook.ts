@@ -24,8 +24,8 @@ const FIELDS: Array<[string, string, string, string, number, number, string]> = 
   ['reviewer', 'Reviewer', 'user', '["feat","task"]', 130, 1, '{}'],
   ['component', 'Component', 'select', '["epic","feat","task","subtask"]', 130, 0, '{"inherit":true,"options":[]}'],
   ['subcomponent', 'Sub-component', 'select', '["epic","feat","task","subtask"]', 140, 0, '{"inherit":true,"options":[]}'],
-  ['links', 'Links', 'links', '["feat","task","subtask"]', 90, 0, '{}'],
-  ['labels', 'Labels', 'labels', '["feat","task","subtask"]', 150, 0, '{}'],
+  ['links', 'Links', 'links', '["epic","feat","task","subtask"]', 90, 0, '{}'],
+  ['labels', 'Labels', 'labels', '["epic","feat","task","subtask"]', 150, 0, '{}'],
 ]
 
 /** Return the existing workbook, or create an empty one. Idempotent. */

@@ -326,7 +326,7 @@ test('compiler: flipping predecessors to issuelink emits one POST /issueLink per
   assert.match(links[1].note, /SS\+2d/, 'lossy mirror is called out')
 })
 
-test('compiler: a link retargeted to a customfield becomes a PUT, not a comment', () => {
+test('compiler: a link whose field is not configured is posted as a comment', () => {
   const custom = MAPPING.map(r => (r.chia === 'links' && r.linkType === 'design')
     ? { ...r, to: { kind: 'customfield', id: '__TODO_CF_PRD_LINK__' } } : r)
   const { ops } = compileRow({
@@ -336,10 +336,26 @@ test('compiler: a link retargeted to a customfield becomes a PUT, not a comment'
       values: { links: [{ type: 'design', url: 'https://docs/prd' }] },
     },
   })
+  const comment = ops.find(o => o.op === 'comment' && o.chiaFields.includes('links(design)'))
+  assert.ok(comment, 'unresolved field falls back to a comment')
+  assert.equal(comment.body.body, 'Design doc / PRD: https://docs/prd')
+  assert.ok(!ops.some(o => o.chiaFields?.includes('links(design)') && o.op === 'update'), 'placeholder field is not written')
+})
+
+test('compiler: a link with a real custom field is a PUT, not a comment', () => {
+  const custom = MAPPING.map(r => (r.chia === 'links' && r.linkType === 'design')
+    ? { ...r, to: { kind: 'customfield', id: 'customfield_10999' } } : r)
+  const { ops } = compileRow({
+    ...baseInput, mapping: custom,
+    row: {
+      ...baseRow, level: 'epic', issueKey: 'PROJ-450', dirty: 1, dirtyFields: ['links'],
+      values: { links: [{ type: 'design', url: 'https://docs/prd' }] },
+    },
+  })
   const put = ops.find(o => o.op === 'update' && o.chiaFields.includes('links(design)'))
   assert.ok(put, 'design link → field update call')
-  assert.equal(put.body.fields['__TODO_CF_PRD_LINK__'], 'https://docs/prd')
-  assert.ok(!ops.some(o => o.op === 'comment'), 'no comment emitted for it')
+  assert.equal(put.body.fields['customfield_10999'], 'https://docs/prd')
+  assert.ok(!ops.some(o => o.op === 'comment' && o.chiaFields.includes('links(design)')), 'no comment when the field exists')
 })
 
 test('compiler: co-owner (no Jira field) rides as its own comment call', () => {

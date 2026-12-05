@@ -109,15 +109,15 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .comphead .add:hover,.comphead .x:hover,.comphead .tw:hover,.comphead .nm:hover{color:var(--fg)}
 .epacts .x{height:20px;padding:0 6px;font-size:14px;color:var(--fg-mute)}
 .epacts .x:hover{color:var(--fg)}
-.epitem{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:5px 12px 5px 34px;
-  border-left:3px solid transparent;font-size:12.5px}
-.epitem .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-.epitem .key{font:10px var(--mono);color:var(--fg-mute);flex:none}
+.epitem{display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:3px 6px 3px 22px;
+  border-left:3px solid transparent}
+.epitem .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  text-align:left;font-weight:600;font-size:12px;padding:4px 0}
+.epitem .acts{display:flex;gap:2px;flex:none;align-items:center}
+.epitem .acts .tb.mini{height:20px;padding:0 5px;font-size:10px}
+.epitem .x{flex:none;height:20px;padding:0 4px;font-size:14px;color:var(--fg-mute)}
 .epitem:hover{background:var(--bg-raise)}
 .epitem.active{background:var(--sel);border-left-color:var(--accent)}
-.epblock{margin:0 0 4px}
-.epacts{display:flex;gap:4px;padding:0 8px 4px 34px}
-.epacts .tb.mini{height:20px;padding:0 6px;font-size:10.5px}
 #rail footer{border-top:1px solid var(--border-soft);padding:5px 0}
 .navbtn{display:flex;gap:9px;align-items:center;width:100%;padding:7px 13px;text-align:left;font-size:12.5px}
 .navbtn:hover{background:var(--bg-raise)}

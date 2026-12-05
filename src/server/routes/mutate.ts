@@ -746,6 +746,38 @@ export function registerMutate(app: FastifyInstance) {
     }
   })
 
+  let statusCache: { at: number; byType: Record<string, string[]> } | null = null
+  async function jiraStatusesByType(): Promise<Record<string, string[]>> {
+    if (statusCache && Date.now() - statusCache.at < 10 * 60_000) return statusCache.byType
+    const workbookProject = get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key || 'ENG'
+    const byType: Record<string, string[]> = {}
+    for (const key of [...new Set([workbookProject, 'FEAT'])]) {
+      const types = await request<Array<{ name?: string; statuses?: Array<{ name?: string }> }>>(`/project/${encodeURIComponent(key)}/statuses`)
+      for (const t of types) {
+        if (!t.name) continue
+        byType[`${key}:${t.name}`] = (t.statuses ?? []).map((s) => s.name).filter((n): n is string => !!n)
+      }
+    }
+    statusCache = { at: Date.now(), byType }
+    return byType
+  }
+
+  app.get<{ Querystring: { type?: string; project?: string } }>('/api/jira/statuses', async (req, reply) => {
+    if (!status().configured) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to load statuses.' } })
+    }
+    const type = (req.query.type ?? 'Task').trim() || 'Task'
+    const project = (req.query.project ?? 'ENG').trim() || 'ENG'
+    try {
+      const byType = await jiraStatusesByType()
+      return { project, type, statuses: byType[`${project}:${type}`] ?? [] }
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
   app.get<{ Querystring: { q?: string } }>('/api/jira/users', async (req, reply) => {
     if (!status().configured) {
       return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to load owners.' } })

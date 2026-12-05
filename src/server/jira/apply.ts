@@ -215,12 +215,16 @@ export function stageFromStatus(name: string | null | undefined): string | null 
   if (!n) return null
   // Whole status names only. "reopened" must not match "open", and it is
   // still "to start" — the sheet does not grow a Reopened stage.
-  if (n === 'reopened' || n === 'open' || n === 'to do' || n === 'to start' || n === 'backlog' || n === 'new') return 'to_start'
-  if (n === 'need info' || n === 'testing pending' || n === 'ready for test') return 'testing_pending'
-  if (n === 'in progress' || n === 'in development' || n === 'in review') return 'in_progress'
-  if (n === 'testing done' || n === 'tested') return 'testing_done'
+  if (['reopened', 'open', 'to do', 'to start', 'backlog', 'new', 'parking lot'].includes(n)) return 'to_start'
+  if (['need info', 'testing pending', 'ready for test', 'pending review', 'code review', 'pending merge'].includes(n)) return 'testing_pending'
+  if ([
+    'in progress', 'in development', 'in review', 'blocked',
+    'concept commit', 'execute commit', 'code complete met', 'roadmap gate met', 'target gate met',
+    'design concept', 'final design review', 'in design (all)',
+  ].includes(n)) return 'in_progress'
+  if (['testing done', 'tested'].includes(n)) return 'testing_done'
   if (n === 'automation done') return 'automation_done'
-  if (n === 'done' || n === 'closed' || n === 'resolved') return 'done'
+  if (['done', 'closed', 'resolved', 'complete', 'cancelled', 'rejected', 'commit gate met', 'promotion gate met'].includes(n)) return 'done'
   return null
 }
 

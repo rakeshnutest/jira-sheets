@@ -862,9 +862,10 @@ export function registerData(app: FastifyInstance) {
       const wantCommit = parseCommitFilter(req.query.commit)
       if (wantCommit.length) rows = rows.filter((r) => wantCommit.includes(commitBucket(r.committed)))
 
+      const epicScoped = Number.isInteger(epicId) && epicId > 0
       const visible = rows.filter((r) => {
-        // committed work only — unless the user explicitly chose commit states
-        if (!pinnedOnly && !wantCommit.length && r.committed !== 1) return false
+        // An epic board shows that epic's work. The global board stays committed-only.
+        if (!pinnedOnly && !wantCommit.length && !epicScoped && r.committed !== 1) return false
         if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
         if (wantOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
@@ -886,16 +887,39 @@ export function registerData(app: FastifyInstance) {
           ? Math.round((visible.filter((r) => doneLike.includes(r.stage ?? '')).length / visible.length) * 100)
           : 0,
       }
-      return {
-        columns: STAGES.map((s) => ({
+      const statusLabel = (r: { statusName?: string | null; stage: string | null }) => {
+        const name = (r.statusName ?? '').trim()
+        if (name && !/^(to start|in progress|done|testing pending|testing done|automation done)$/i.test(name)) return name
+        const mapped: Record<string, string> = {
+          to_start: 'Open', in_progress: 'In Progress', done: 'Resolved',
+          testing_pending: 'Need Info', testing_done: 'Resolved', automation_done: 'Resolved',
+        }
+        return mapped[r.stage ?? ''] ?? 'Open'
+      }
+      const statusOrder = ['Backlog', 'Open', 'Reopened', 'To Do', 'In Progress', 'Need Info', 'Pending Review', 'Blocked', 'Code Review', 'Pending Merge', 'Concept Commit', 'Execute Commit', 'Code Complete Met', 'Roadmap Gate Met', 'Target Gate Met', 'Commit Gate Met', 'Promotion Gate Met', 'Resolved', 'Closed', 'Done', 'Cancelled']
+      const columns = epicScoped
+        ? [...new Set(visible.map(statusLabel))]
+          .sort((a, b) => {
+            const ia = statusOrder.indexOf(a)
+            const ib = statusOrder.indexOf(b)
+            return (ia < 0 ? 80 : ia) - (ib < 0 ? 80 : ib) || a.localeCompare(b)
+          })
+          .map((name) => ({
+            id: name,
+            label: name,
+            rows: visible.filter((r) => statusLabel(r) === name)
+              .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+          }))
+        : STAGES.map((s) => ({
           id: s,
           label: s.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()),
-          // pinned cards surface; within each group the sheet order holds
           rows: visible.filter((r) => r.stage === s)
             .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
-        })),
+        }))
+      return {
+        columns,
         summary,
-        committedOnly: wantCommit.length === 0,
+        committedOnly: !epicScoped && wantCommit.length === 0,
         commit: wantCommit,
         scope: ids.length ? 'selection' : 'workbook',
         sheetIds: ids,

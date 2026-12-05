@@ -110,8 +110,34 @@ function stageChip(stage, blocked, gateLocked, statusName) {
   if (gateLocked) { const l = el('span', 'lock', '🔒'); l.title = 'Close gate: needs a Gerrit or design link'; n.append(l) }
   return n
 }
-function jiraStatusLabel(stage, _statusName) {
-  return STAGE_LABEL[stage] ?? (stage ?? '').replace(/_/g, ' ')
+function jiraStatusLabel(stage, statusName) {
+  const name = (statusName ?? '').trim()
+  const fromPipeline = {
+    'to start': 'Open', 'in progress': 'In Progress', done: 'Resolved',
+    'testing pending': 'Need Info', 'testing done': 'Resolved', 'automation done': 'Resolved',
+  }
+  if (name && fromPipeline[name.toLowerCase()]) return fromPipeline[name.toLowerCase()]
+  if (name) return name
+  return fromPipeline[(stage ?? '').replace(/_/g, ' ')] ?? STAGE_LABEL[stage] ?? 'Open'
+}
+function stageForStatus(name) {
+  const n = (name ?? '').trim().toLowerCase()
+  if (['reopened', 'open', 'to do', 'backlog', 'new', 'parking lot'].includes(n)) return 'to_start'
+  if (['need info', 'pending review', 'code review', 'pending merge'].includes(n)) return 'testing_pending'
+  if (['in progress', 'blocked', 'concept commit', 'execute commit', 'code complete met', 'roadmap gate met', 'target gate met', 'design concept', 'final design review', 'in design (all)'].includes(n)) return 'in_progress'
+  if (['done', 'closed', 'resolved', 'complete', 'cancelled', 'rejected', 'commit gate met', 'promotion gate met'].includes(n)) return 'done'
+  return 'in_progress'
+}
+function jiraTypeFor(r) {
+  const key = r.issueKey ?? ''
+  const project = key.startsWith('FEAT-') ? 'FEAT' : 'ENG'
+  let type = 'Task'
+  if (project === 'FEAT') type = r.level === 'epic' ? 'Epic' : 'Feature'
+  else if (r.level === 'epic') type = 'Epic'
+  else if (r.level === 'bug') type = 'Bug'
+  else if (r.level === 'subtask') type = 'Sub-task'
+  else if (r.level === 'feat') type = 'Story'
+  return { project, type }
 }
 const KIND_LABEL = { epic: 'EPIC', feat: 'FEAT', task: 'TASK', bug: 'BUG', subtask: 'SUB' }
 function commitChip(v) {
@@ -448,14 +474,14 @@ function componentTree(s, q) {
     for (const r of epics) {
       const on = (S.focusEpicId === r.id && S.view === 'sheet')
         || (S.boardEpicId === r.id && (S.view === 'kanban' || S.view === 'gantt'))
-      const block = el('div', 'epblock')
-      const b = el('button', 'epitem' + (on ? ' active' : ''))
-      b.append(el('span', 't', r.summary), el('span', 'key', r.issueKey ?? ''))
-      b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; go('sheet') }
-      const acts = el('div', 'epacts')
-      for (const [label, view] of [['⊞ Kanban', 'kanban'], ['▭ Gantt', 'gantt']]) {
+      const block = el('div', 'epitem' + (on ? ' active' : ''))
+      const b = el('button', 't', r.summary)
+      b.title = r.issueKey ? `${r.summary} · ${r.issueKey}` : r.summary
+      b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; S.boardEpicId = r.id; go('sheet') }
+      const acts = el('span', 'acts')
+      for (const [label, view] of [['Kanban', 'kanban'], ['Gantt', 'gantt']]) {
         const btn = el('button', 'tb mini', label)
-        btn.title = `${label.slice(2)} for ${r.summary}`
+        btn.title = `${label} for ${r.summary}`
         btn.onclick = (e) => {
           e.stopPropagation()
           S.sheetId = s.id
@@ -465,11 +491,10 @@ function componentTree(s, q) {
         }
         acts.append(btn)
       }
-      const del = el('button', 'tb mini x', '×')
+      const del = el('button', 'x', '×')
       del.title = 'Delete epic'
       del.onclick = (e) => { e.stopPropagation(); deleteEpic(r) }
-      acts.append(del)
-      block.append(b, acts)
+      block.append(b, acts, del)
       wrap.append(block)
     }
   }
@@ -813,7 +838,7 @@ async function viewSheet() {
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
   thead.append(htr); t.append(thead)
   const tb = el('tbody')
-  const visible = (r) => { let p = r.parentId; while (p) { if (S.collapsed.has(p)) return false; p = rows.find((x) => x.id === p)?.parentId } return true }
+  const visible = (r) => !rowHidden(r.id, rows)
   let gridRows = isComponent
     ? (epicFocus ? rows.filter((r) => r.id !== epicFocus.id && epicUnder(r, epicFocus.id, rows)) : [])
     : rows
@@ -823,9 +848,13 @@ async function viewSheet() {
       if (!name || !S.filters.owners.has(name)) return false
     }
     if (S.filters.labels.size && ![...S.filters.labels].some((l) => (r.labels ?? []).includes(l))) return false
+    if (S.filters.commit.size) {
+      const bucket = r.committed === 1 ? 'committed' : r.committed === 0 ? 'deferred' : 'blank'
+      if (!S.filters.commit.has(bucket)) return false
+    }
     return true
   }
-  const filtering = S.filters.owners.size || S.filters.labels.size
+  const filtering = S.filters.owners.size || S.filters.labels.size || S.filters.commit.size
   if (filtering) {
     const keep = new Set()
     for (const r of gridRows) {
@@ -855,8 +884,31 @@ async function viewSheet() {
   renderRail()
 }
 
+function rowHidden(id, rows) {
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  let p = byId.get(id)?.parentId
+  while (p) {
+    if (S.collapsed.has(p)) return true
+    p = byId.get(p)?.parentId
+  }
+  return false
+}
+function applyCollapse(rows) {
+  for (const tr of document.querySelectorAll('#view .grid tbody tr')) {
+    tr.hidden = rowHidden(Number(tr.dataset.id), rows)
+  }
+}
+function toggleCollapse(r, rows) {
+  S.collapsed.has(r.id) ? S.collapsed.delete(r.id) : S.collapsed.add(r.id)
+  applyCollapse(rows)
+  const tr = document.querySelector(`#view .grid tbody tr[data-id="${r.id}"]`)
+  const tw = tr?.querySelector('.tw')
+  if (tw) tw.textContent = S.collapsed.has(r.id) ? '▸' : '▾'
+}
+
 function rowTr(r, rows, custom = []) {
   const tr = el('tr', `lvl-${r.level}` + (r.overdue ? ' overdue' : ''))
+  tr.dataset.id = String(r.id)
   const hasKids = rows.some((x) => x.parentId === r.id)
   // Only flag the gate where closing is actually in play — a 🔒 on every
   // not-started row is noise, not information.
@@ -875,7 +927,10 @@ function rowTr(r, rows, custom = []) {
   const sum = el('td', 'sum')
   const tree = el('div', 'tree'); tree.style.paddingLeft = (depth * 15) + 'px'
   const tw = el('span', 'tw', hasKids ? (S.collapsed.has(r.id) ? '▸' : '▾') : '')
-  if (hasKids) tw.onclick = () => { S.collapsed.has(r.id) ? S.collapsed.delete(r.id) : S.collapsed.add(r.id); viewSheet() }
+  if (hasKids) {
+    tw.title = S.collapsed.has(r.id) ? 'Expand' : 'Collapse'
+    tw.onclick = (e) => { e.stopPropagation(); toggleCollapse(r, rows) }
+  }
   tree.append(tw)
   if (KIND_LABEL[r.level]) tree.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   const dot = el('span', 'bar-dot'); dot.style.background = featColorVar(r); tree.append(dot)
@@ -1189,10 +1244,42 @@ function sheetFilterBar(shown, total, rows) {
   }
   mk('owners', 'Owner', owners, (p) => p.name, (p) => p.displayName)
   mk('labels', 'Labels', labels.map((name) => ({ name })), (l) => l.name, (l) => l.name)
+  const commit = S.filters.commit
+  const notCommitted = commit.has('deferred') || commit.has('blank')
+  const commitOn = (commit.has('committed') ? 1 : 0) + (notCommitted ? 1 : 0)
+  const cb = el('button', 'tb', commitOn ? `Commit: ${commitOn}` : 'Commit ▾')
+  cb.title = 'Show committed work, work that is not committed, or both'
+  cb.setAttribute('aria-pressed', String(commitOn > 0))
+  cb.onclick = (e) => popover(e.currentTarget, (p, close) => {
+    p.append(el('div', 'hd', 'Commit'))
+    const choices = [
+      ['committed', 'Committed', commit.has('committed')],
+      ['open', 'Not committed', notCommitted],
+    ]
+    for (const [k, label, on] of choices) {
+      const btn = el('button')
+      btn.append(el('span', null, on ? '☑' : '☐'), el('span', null, label))
+      btn.onclick = () => {
+        if (k === 'committed') commit.has('committed') ? commit.delete('committed') : commit.add('committed')
+        else if (commit.has('deferred') || commit.has('blank')) { commit.delete('deferred'); commit.delete('blank') }
+        else { commit.add('deferred'); commit.add('blank') }
+        close()
+        go('sheet')
+      }
+      p.append(btn)
+    }
+    if (commitOn) {
+      p.append(el('div', 'sep'))
+      const c = el('button', null, 'Clear')
+      c.onclick = () => { commit.clear(); close(); go('sheet') }
+      p.append(c)
+    }
+  })
+  bar.append(cb)
   bar.append(el('span', null, `${shown} of ${total} FEATs and tasks`))
-  if (S.filters.owners.size || S.filters.labels.size) {
+  if (S.filters.owners.size || S.filters.labels.size || commit.size) {
     const c = el('button', 'tb', 'clear')
-    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); go('sheet') }
+    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); go('sheet') }
     bar.append(c)
   }
 }
@@ -1362,22 +1449,26 @@ async function setCell(r, key, value, quiet) {
 
 /* ---------- stage / commit / blocked ---------- */
 function stageMenu(anchor, r) {
-  popover(anchor, (p, close) => {
-    p.append(el('div', 'hd', 'Stage'))
-    for (const s of STAGES) {
-      const b = el('button'); b.append(stageChip(s, false, false))
-      if (s === r.stage) b.append(el('span', null, '✓'))
-      b.onclick = async () => { close(); await setStage(r, s) }
-      p.append(b)
+  popover(anchor, async (p, close) => {
+    p.append(el('div', 'hd', 'Jira status'))
+    const box = el('div')
+    p.append(box)
+    box.append(el('div', 'hd', 'Loading workflow…'))
+    const kind = jiraTypeFor(r)
+    let statuses = []
+    try { statuses = (await api('/api/jira/statuses?project=' + encodeURIComponent(kind.project) + '&type=' + encodeURIComponent(kind.type))).statuses ?? [] }
+    catch (e) { box.innerHTML = ''; box.append(el('div', 'hd', e.message)); return }
+    const current = jiraStatusLabel(r.stage, r.statusName)
+    if (current && !statuses.includes(current)) statuses = [current, ...statuses]
+    box.innerHTML = ''
+    if (!statuses.length) box.append(el('div', 'hd', 'This issue type has no statuses in Jira'))
+    for (const name of statuses) {
+      const b = el('button')
+      b.append(stageChip(stageForStatus(name), false, false, name))
+      if (name === current) b.append(el('span', null, '✓'))
+      b.onclick = async () => { close(); await setStage(r, stageForStatus(name), name) }
+      box.append(b)
     }
-    p.append(el('div', 'sep'))
-    const bl = el('button', null, r.blocked ? '⛔ Unblock' : '⛔ Blocked')
-    bl.onclick = async () => {
-      close()
-      await guard(() => api(`/api/rows/${r.id}/blocked`, { method: 'POST', body: { blocked: !r.blocked } }), r.blocked ? 'Unblocked' : 'Blocked')
-      await refresh()
-    }
-    p.append(bl)
   })
 }
 async function setStage(r, stage, statusName) {
@@ -2658,7 +2749,7 @@ async function viewKanban(opts = {}) {
   topbar([pinnedBoard ? '📌 Pinned board' : '⊞ Kanban',
     { el: el('span', 'ekey', pinnedBoard
       ? `${boardRows.length} pinned card${boardRows.length === 1 ? '' : 's'} · hand-picked${S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ', commit state ignored'}`
-      : epicSelLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : ' · committed work only')) },
+      : epicSelLabel() + (S.filters.commit.size ? ' · commit: ' + [...S.filters.commit].join('+') : (S.boardEpicId ? ` · ${boardRows.length} on this epic` : ' · committed work only'))) },
     'spacer',
     { el: featFilterNode(featsOnEpic(d.feats ?? []), pinnedBoard ? 'pinned' : 'kanban') },
     { label: `✓ Clear comment status${kanbanUpdated ? ` (${kanbanUpdated})` : ''}`,
@@ -2679,7 +2770,7 @@ async function viewKanban(opts = {}) {
   filterBar(d.shown, d.total, ['commit', 'labels', 'owners'])
   const bar = $('#subbar')
   bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
-  if (d.notCommitted) {
+  if (d.notCommitted && !S.boardEpicId) {
     const n = el('span', null, `· ${d.notCommitted} not committed — decide those on the Commit board`)
     n.style.opacity = '.75'
     bar.append(n)
@@ -2691,8 +2782,9 @@ async function viewKanban(opts = {}) {
   for (const c of d.columns) {
     const col = el('div', 'col')
     const h = el('h3')
-    h.style.background = `var(--s-${c.id}-bg)`; h.style.color = `var(--s-${c.id}-fg)`
-    h.append(el('span', null, STAGE_ICON[c.id]), el('span', null, c.label), el('span', 'n', String(c.rows.length)))
+    const bucket = STAGES.includes(c.id) ? c.id : stageForStatus(c.id)
+    h.style.background = `var(--s-${bucket}-bg)`; h.style.color = `var(--s-${bucket}-fg)`
+    h.append(el('span', null, STAGE_ICON[bucket] ?? ''), el('span', null, c.label), el('span', 'n', String(c.rows.length)))
     col.append(h)
     const items = el('div', 'items')
     for (const r of c.rows) items.append(cardFor(r))
@@ -2702,7 +2794,9 @@ async function viewKanban(opts = {}) {
       e.preventDefault()
       const id = Number(e.dataTransfer.getData('text/plain'))
       const row = d.columns.flatMap((x) => x.rows).find((x) => x.id === id)
-      if (row && row.stage !== c.id) await setStage(row, c.id)
+      if (row && row.statusName !== c.id && row.stage !== c.id) {
+        await setStage(row, STAGES.includes(c.id) ? c.id : stageForStatus(c.id), STAGES.includes(c.id) ? undefined : c.id)
+      }
     }
     col.append(items); host.append(col)
   }

@@ -34,7 +34,7 @@ const API_INDEX = {
     'GET/POST /api/admin/labels', 'POST /api/admin/labels/bulk', 'DELETE /api/admin/labels/:id',
     'GET /api/admin/people', 'POST /api/admin/people', 'PATCH /api/admin/people/:id', 'DELETE /api/admin/people/:id',
     'GET /api/admin/fields', 'POST /api/admin/fields', 'PATCH /api/admin/fields/:id', 'DELETE /api/admin/fields/:id',
-    'GET/PUT /api/admin/required-fields', 'GET/PUT /api/admin/month-labels',
+    'GET/PUT /api/admin/required-fields', 'GET/PUT /api/admin/month-labels', 'GET/PUT /api/admin/work-hours',
     'GET /api/admin/calendars', 'POST /api/admin/calendars/:id/holidays', 'DELETE /api/admin/calendars/:id/holidays/:date',
     'GET /api/admin/health', 'GET /api/admin/audit'],
 }

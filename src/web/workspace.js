@@ -703,7 +703,7 @@ function rowTr(r, rows, custom = []) {
   pd.append(pb); tr.append(pd)
 
   const du = el('td', 'dur')
-  const db = el('button', 'chip' + (r.duration != null ? '' : ' blank'), r.duration != null ? `${r.duration}${r.durationUnit === 'ed' ? 'ed' : 'd'}` : '—')
+  const db = el('button', 'chip' + (r.duration != null ? '' : ' blank'), r.duration != null ? `${r.duration}${r.durationUnit === 'ed' ? 'ed' : r.durationUnit === 'h' ? 'h' : 'd'}` : '—')
   db.title = 'Edit duration and start'; db.onclick = () => scheduleModal(r); du.append(db); tr.append(du)
 
   const startTd = el('td', 'mono')
@@ -1348,7 +1348,14 @@ function scheduleModal(r, focus) {
     }
 
     const st = el('input'); st.type = 'date'; st.value = r.start ?? ''
-    const du = el('input'); du.type = 'number'; du.min = '0'; du.value = r.duration ?? ''
+    const du = el('input'); du.type = 'text'; du.inputMode = 'decimal'
+    du.value = r.duration != null ? `${r.duration}${r.durationUnit === 'h' ? 'h' : ''}` : ''
+    du.placeholder = 'e.g. 5 or 12h'
+    // "12h" = twelve hours (admin sets the working-day length); plain number = working days
+    const parseDur = () => {
+      const m = du.value.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(h?)$/)
+      return m ? { value: Number(m[1]), unit: m[2] === 'h' ? 'h' : 'd' } : null
+    }
     const en = el('input'); en.type = 'date'; en.value = r.end ?? ''
 
     const grid = el('div', 'inline')
@@ -1360,7 +1367,7 @@ function scheduleModal(r, focus) {
     }
     grid.append(
       wrap('Start', st, 'start-no-earlier-than'),
-      wrap('Duration (working days)', du, '0 = milestone'),
+      wrap('Duration', du, 'working days, or hours with an h — 0 = milestone'),
       wrap('End', en, 'inclusive'),
     )
     m.append(grid)
@@ -1400,10 +1407,14 @@ function scheduleModal(r, focus) {
         note.className = 'note ok'
         note.textContent = `${n} working day${n === 1 ? '' : 's'} — weekends excluded. Holidays are applied on the server, so the end may shift by a day or two.`
       } else if (changed === 'duration' || changed === 'start') {
-        if (st.value && du.value) {
-          en.value = addWD(st.value, Number(du.value))
+        const d = parseDur()
+        if (st.value && d && d.unit === 'd') {
+          en.value = addWD(st.value, d.value)
           note.className = 'note warn'
           note.textContent = 'End recalculated from start + duration (holidays applied on apply).'
+        } else if (st.value && d && d.unit === 'h') {
+          note.className = 'note warn'
+          note.textContent = `${d.value}h — the end lands when you apply, using the admin working-day length.`
         }
       }
     }
@@ -1429,7 +1440,11 @@ function scheduleModal(r, focus) {
       const body = { start: st.value || undefined }
       // Send whichever the user last set; the other is derived from it.
       if (last === 'end' && en.value) body.end = en.value
-      else body.duration = du.value === '' ? null : Number(du.value)
+      else {
+        const d = parseDur()
+        body.duration = du.value.trim() === '' ? null : d ? d.value : Number(du.value)
+        if (d) body.durationUnit = d.unit
+      }
       close()
       const res = await guard(() => api(`/api/rows/${r.id}/schedule`, { method: 'PATCH', body }), null)
       if (res.cycles?.length) toast('Refused: that would create a dependency cycle. No dates changed.', 'err')
@@ -2871,7 +2886,7 @@ async function admPanel(body) {
       const cfg = await api('/api/admin/month-labels')
       body.append(el('h3', null, 'Auto month labels'))
       body.append(el('p', 'hint',
-        'When on, every task and subtask automatically carries a label for its START month — start 01-12-2026 → "dec-2026", or "pan-dec-2026" with prefix "pan" (switch the basis to the end month if you bucket by due date). The label follows the date when the schedule moves; labels you add by hand are never touched.'))
+        'When on, every task and subtask automatically carries a label for its START month — start 01-12-2026 with prefix "pan" → "pan-dec-2026" (switch the basis to the end month if you bucket by due date). The label follows the date when the schedule moves; labels you add by hand are never touched. A PREFIX IS REQUIRED — with no prefix, nothing is stamped.'))
       const rowEl = el('div'); rowEl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0 14px;flex-wrap:wrap'
       const chk = el('input'); chk.type = 'checkbox'; chk.checked = !!cfg.enabled; chk.id = 'mlchk'
       const lbl = el('label', null, 'Enabled'); lbl.htmlFor = 'mlchk'
@@ -2884,7 +2899,7 @@ async function admPanel(body) {
         basis.append(o)
       }
       const preview = el('span', 'hint', '')
-      const upd = () => { preview.textContent = '→ ' + (inp.value.trim() ? inp.value.trim().toLowerCase() + '-' : '') + 'dec-2026' }
+      const upd = () => { preview.textContent = inp.value.trim() ? '→ ' + inp.value.trim().toLowerCase() + '-dec-2026' : '(no prefix — stamping off)' }
       inp.oninput = upd; upd()
       const save = el('button', 'tb', 'Save')
       save.onclick = async () => {
@@ -3070,6 +3085,22 @@ async function admPanel(body) {
 
   if (S.admPanel === 'calendar') {
     H('Calendar & holidays', 'Weekends are non-working by default, so a 5-day task starting Friday ends Thursday rather than swallowing the weekend.')
+    // ---- working-day length: lets durations be entered in hours ----
+    {
+      const wh = await api('/api/admin/work-hours')
+      body.append(el('h3', null, 'Working day length'))
+      body.append(el('p', 'hint', 'Durations can be typed in hours (e.g. "12h" in the Dates dialog); they span the calendar at this many working hours per day — 12h at 8h/day covers 2 days.'))
+      const rowEl = el('div'); rowEl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0 14px'
+      const inp = el('input'); inp.type = 'number'; inp.min = '1'; inp.max = '24'; inp.value = String(wh.hoursPerDay)
+      inp.style.cssText = 'width:80px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)'
+      const save = el('button', 'tb', 'Save')
+      save.onclick = async () => {
+        const r = await guard(() => api('/api/admin/work-hours', { method: 'PUT', body: { hoursPerDay: Number(inp.value) } }), null)
+        if (r) { toast(`Working day = ${r.hoursPerDay}h · ${r.rescheduled} rows rescheduled`); go('admin') }
+      }
+      rowEl.append(inp, el('span', 'hint', 'hours per working day'), save)
+      body.append(rowEl)
+    }
     const cals = await api('/api/admin/calendars')
     for (const cal of cals) {
       body.append(el('h3', null, cal.name))

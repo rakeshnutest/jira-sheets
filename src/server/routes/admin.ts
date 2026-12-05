@@ -11,7 +11,7 @@ import { status, saveToken, setServer } from '../jira/credential.ts'
 import { verifyCandidate, jira, errDetail, errStatus } from '../jira/client.ts'
 import { log } from '../log.ts'
 import { putSetting } from './setup.ts'
-import { monthLabelConfig, syncMonthLabels, clearMonthLabels } from '../schedule.ts'
+import { monthLabelConfig, syncMonthLabels, clearMonthLabels, hoursPerDaySetting, recompute } from '../schedule.ts'
 import { unresolved } from '../../../config/jira.instance.ts'
 
 const COOKIE = 'js_admin'
@@ -327,10 +327,14 @@ export function registerAdmin(app: FastifyInstance) {
       if (wb && prev.enabled && prev.prefix !== prefix) clearMonthLabels(wb.id, prev.prefix)
       putSetting('month_labels', JSON.stringify(cfg))
       // Apply immediately — the new stamping shows up without waiting for a reschedule.
-      const changed = wb && cfg.enabled ? syncMonthLabels(wb.id) : 0
+      const changed = wb && cfg.enabled && prefix ? syncMonthLabels(wb.id) : 0
+      const inert = cfg.enabled && !prefix
       run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
         'month_labels.set', 'setting', 'month_labels', JSON.stringify(cfg), now())
-      return { ok: true, ...cfg, changed }
+      return {
+        ok: true, ...cfg, changed,
+        ...(inert ? { note: 'No prefix, no auto month label — set a prefix for stamping to act.' } : {}),
+      }
     },
   )
 
@@ -566,6 +570,30 @@ export function registerAdmin(app: FastifyInstance) {
   )
 
   /* ---- Calendar & holidays (§8.8 panel 7) ------------------------------ */
+
+  /* ---------------- working-day length (hour durations, §17.11) ---------------- */
+
+  app.get('/api/admin/work-hours', { preHandler: requireAdmin }, async () => ({
+    hoursPerDay: hoursPerDaySetting(),
+    note: 'Durations may be entered in hours (e.g. "12h"); they convert to calendar spans at this many working hours per day — 12h at 8h/day spans 2 days. Dates stay day-granular.',
+  }))
+
+  app.put<{ Body: { hoursPerDay?: number } }>(
+    '/api/admin/work-hours', { preHandler: requireAdmin },
+    async (req, reply) => {
+      const h = Number(req.body?.hoursPerDay)
+      if (!Number.isFinite(h) || h < 1 || h > 24) {
+        return reply.code(400).send({ error: { code: 'bad_hours', message: 'hoursPerDay must be a number from 1 to 24' } })
+      }
+      putSetting('hours_per_day', String(h))
+      // Hour-based durations span differently now — recompute immediately.
+      const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+      const res = wb ? recompute(wb.id) : null
+      run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+        'work_hours.set', 'setting', 'hours_per_day', String(h), now())
+      return { ok: true, hoursPerDay: h, rescheduled: res?.updated ?? 0 }
+    },
+  )
 
   app.get('/api/admin/calendars', { preHandler: requireAdmin }, async () => {
     const cals = all<{ id: number }>('SELECT * FROM calendar ORDER BY is_default DESC, id')

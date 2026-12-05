@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   iso, parse, isWorking, nextWorking,
-  addWorkingDays, subWorkingDays, wdDiff, workingDaysInclusive,
+  addWorkingDays, subWorkingDays, wdDiff, workingDaysInclusive, durationDays,
 } from '../src/server/schedule.ts'
 
 // Mon–Fri working, no exceptions.
@@ -126,4 +126,17 @@ test('long span: 60 working days crosses 12 weekends exactly', () => {
   assert.equal(workingDaysInclusive(parse('2026-01-05'), end, CAL), 60)
   // 60 working days from a Monday = 12 whole weeks − 1 day
   assert.equal(iso(end), '2026-03-27')
+})
+
+test('hour durations: convert against the working-day length, dates stay day-granular', () => {
+  // 4h at 8h/day fits one day; 12h needs two; 12h at 12h/day fits one
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 4, CAL, 'h', 8)), '2026-01-05')
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 12, CAL, 'h', 8)), '2026-01-06')
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 12, CAL, 'h', 12)), '2026-01-05')
+  // 40h at 8h/day = a full week: Mon → Fri
+  assert.equal(iso(addWorkingDays(parse('2026-01-05'), 40, CAL, 'h', 8)), '2026-01-09')
+  // hour spans skip weekends like any working-day span: Fri + 16h → Mon
+  assert.equal(iso(addWorkingDays(parse('2026-01-09'), 16, CAL, 'h', 8)), '2026-01-12')
+  assert.equal(durationDays(0, 'h', 8), 0, '0h milestone')
+  assert.equal(durationDays(1, 'h', 8), 1, 'any positive hours span at least one day')
 })

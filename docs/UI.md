@@ -36,7 +36,10 @@ Rows:
 - **📌 Pin** — on every card/row; pinned items float and populate the Pinned board.
 - **Dates** — Start and End are editable; editing End recalculates Duration
   (inclusive working days: Mon + 5d = Fri). Weekends and admin holidays are
-  skipped automatically.
+  skipped automatically. Duration also takes **hours**: type `12h` in the
+  Dates dialog — it spans the calendar at the working-day length set in
+  Admin → Calendar (default 8h/day, so 12h covers 2 days) and the grid chip
+  shows `12h`.
 - **Predecessors** — Smartsheet-style: type the predecessor's serial number
   (e.g. `3`, `3SS+2d`). The picker groups candidates: same FEAT, same EPIC,
   other epics. Implicit relationship is finish-to-start on the predecessor's
@@ -130,7 +133,7 @@ The only place with a login. Manage: KPIs, the label catalog (single or bulk
 — paste `JAN-2027 FEB-2027 …` in one go — plus **Auto month labels**: switch
 it on with a prefix like `pan` and every task/subtask automatically carries
 `pan-dec-2026` for its START month (or end month, selectable), following the
-date when the schedule moves), people, custom fields (they ride
+date when the schedule moves — no prefix set means nothing is stamped), people, custom fields (they ride
 along in exports automatically), working calendars (weekends off by default,
 add holidays or working weekends), the Jira connection (PAT update at expiry —
 write-only), GitHub token rotation, health and audit.

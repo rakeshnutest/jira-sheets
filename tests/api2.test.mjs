@@ -312,3 +312,58 @@ test('auto month labels: dates stamp pan-dec-2026 (start-month default, end sele
   assert.equal((await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: false, prefix: 'core' } })).status, 200)
   assert.equal((await api('/api/admin/month-labels')).status, 401, 'admin-gated')
 })
+
+test('hour durations: 12h spans 2 days at 8h/day, 1 day at 12h/day; chip unit persists', async () => {
+  const feat = rows.find(r => r.level === 'feat')
+  const mk = await api('/api/rows', { method: 'POST', body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary: 'hour task' } })
+  const id = mk.json.row?.id ?? mk.json.id ?? mk.json.rowId
+
+  const set = await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2026-12-07', duration: 12, durationUnit: 'h' } })
+  assert.equal(set.status, 200)
+  let fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.equal(fresh.duration, 12)
+  assert.equal(fresh.durationUnit, 'h')
+  assert.equal(fresh.end, '2026-12-08', '12h at the default 8h/day spans Mon→Tue')
+
+  // lengthen the working day → the same 12h fits in one
+  const wh = await api('/api/admin/work-hours', { method: 'PUT', admin: true, body: { hoursPerDay: 12 } })
+  assert.equal(wh.status, 200)
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.equal(fresh.end, '2026-12-07', '12h at 12h/day spans one day')
+
+  // restore + validation + gate
+  await api('/api/admin/work-hours', { method: 'PUT', admin: true, body: { hoursPerDay: 8 } })
+  assert.equal((await api('/api/admin/work-hours', { method: 'PUT', admin: true, body: { hoursPerDay: 0 } })).status, 400)
+  assert.equal((await api('/api/admin/work-hours')).status, 401, 'admin-gated')
+  assert.equal((await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { duration: 2, durationUnit: 'weeks' } })).status, 400, 'unknown unit refused')
+
+  // editing the END date returns the row to day units
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2026-12-07', end: '2026-12-09' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.equal(fresh.durationUnit, 'd')
+  assert.equal(fresh.duration, 3)
+})
+
+test('month labels: no prefix means nothing is stamped, and clearing the prefix strips old stamps', async () => {
+  const feat = rows.find(r => r.level === 'feat')
+  const mk = await api('/api/rows', { method: 'POST', body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary: 'prefixless task' } })
+  const id = mk.json.row?.id ?? mk.json.id ?? mk.json.rowId
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2026-12-01', end: '2026-12-01' } })
+
+  // enabled WITHOUT a prefix → inert, with the note saying so
+  const on = await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: '' } })
+  assert.equal(on.status, 200)
+  assert.equal(on.json.changed, 0)
+  assert.match(on.json.note ?? '', /No prefix, no auto month label/)
+  let fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(!fresh.labels.some(l => /^(dec|jan)-\d{4}$/.test(l)), 'no bare stamps without a prefix')
+
+  // with a prefix it stamps; clearing the prefix strips those stamps again
+  await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'tmp' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('tmp-dec-2026'))
+  await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: '' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(!fresh.labels.some(l => l.startsWith('tmp-')), 'old-prefix stamps cleared when the prefix is removed')
+  await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: false, prefix: '' } })
+})

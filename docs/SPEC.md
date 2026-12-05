@@ -2543,9 +2543,26 @@ the configured lowercase format are managed — hand-added labels (JAN-2027
 style) are never touched; needed catalog entries are auto-created
 (category `month-auto`) so the catalog-only rule and every label filter
 keep working; switching the prefix strips the old prefix's labels and
-re-stamps. API: `GET/PUT /api/admin/month-labels` (prefix validated to
-Jira label rules). Engine: `syncMonthLabels`/`clearMonthLabels` in
-schedule.ts, invoked from `recompute()`.
+re-stamps. **A prefix is required: with no prefix, nothing is stamped** — an
+unprefixed `dec-2026` would be indistinguishable from a hand-made label,
+so the feature only acts when a prefix marks its territory (and clearing
+the prefix strips its old stamps). API: `GET/PUT /api/admin/month-labels`
+(prefix validated to Jira label rules). Engine:
+`syncMonthLabels`/`clearMonthLabels` in schedule.ts, invoked from
+`recompute()`.
+
+### 17.11 Hour durations (December 2026)
+
+Durations may be entered in **hours**: `durationUnit: 'h'` on the schedule
+PATCH (the Dates dialog accepts `12h`). Hours convert to calendar spans at
+the admin-configurable working-day length (`GET/PUT /api/admin/work-hours`,
+`hoursPerDay` 1–24, default 8): 12h at 8h/day spans 2 days, at 12h/day one
+day; 0h is a milestone; any positive hours span at least one day; hour
+spans skip weekends/holidays like any working-day span. Dates stay
+day-granular — hours refine the estimate, not the calendar. Changing the
+working-day length recomputes immediately. Editing a row's END date
+returns it to day units (that is what the dates say). Engine:
+`durationDays`/`hoursPerDaySetting` in schedule.ts; `DurUnit = d | ed | h`.
 
 ---
 

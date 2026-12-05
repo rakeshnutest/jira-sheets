@@ -513,7 +513,7 @@ export function registerData(app: FastifyInstance) {
   })
 
   /** Scheduling edit: duration / dates / mode. Returns the blast radius (§7.8). */
-  app.patch<{ Params: { id: string }; Body: { duration?: number | null; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
+  app.patch<{ Params: { id: string }; Body: { duration?: number | null; durationUnit?: string; start?: string; end?: string; mode?: 'auto' | 'manual'; preview?: boolean } }>(
     '/api/rows/:id/schedule',
     async (req, reply) => {
       const id = Number(req.params.id)
@@ -546,9 +546,18 @@ export function registerData(app: FastifyInstance) {
           (r.duration_unit === 'ed' ? 'ed' : 'd'))
       }
 
+      const unit = req.body?.durationUnit
+      if (unit !== undefined && !['d', 'ed', 'h'].includes(unit)) {
+        return reply.code(400).send({ error: { code: 'bad_unit', message: 'durationUnit must be d, ed or h' } })
+      }
+
       tx(() => {
         const dur = derivedDuration ?? req.body?.duration
         if (dur !== undefined && dur !== null) run('UPDATE row SET duration=? WHERE id=?', dur, id)
+        // Editing the END always lands in days (that is what the dates say);
+        // an explicit unit rides along with a duration edit.
+        if (derivedDuration != null) run("UPDATE row SET duration_unit='d' WHERE id=?", id)
+        else if (unit && req.body?.duration != null) run('UPDATE row SET duration_unit=? WHERE id=?', unit, id)
         if (req.body?.mode) run('UPDATE row SET schedule_mode=? WHERE id=?', req.body.mode, id)
         if (req.body?.start) {
           run(

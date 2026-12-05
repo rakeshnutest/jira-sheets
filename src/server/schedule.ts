@@ -44,8 +44,27 @@ export function nextWorking(d: Date, cal: Cal): Date {
   return x
 }
 
+export type DurUnit = 'd' | 'ed' | 'h'
+
+/**
+ * Working-day span of a duration. Hours convert against the configurable
+ * working-day length (admin "work hours", default 8): a 4h task spans one
+ * day, 12h spans two at 8h/day. Dates stay day-granular — hours refine the
+ * ESTIMATE, not the calendar.
+ */
+export function durationDays(n: number, unit: DurUnit, hoursPerDay = 8): number {
+  if (unit !== 'h') return n
+  return n <= 0 ? 0 : Math.max(1, Math.ceil(n / Math.max(1, hoursPerDay)))
+}
+
+export function hoursPerDaySetting(): number {
+  const raw = Number(get<{ value: string }>("SELECT value FROM app_setting WHERE key='hours_per_day'")?.value)
+  return Number.isFinite(raw) && raw >= 1 && raw <= 24 ? raw : 8
+}
+
 /** Inclusive: addWorkingDays(Mon, 5) → Fri. Duration 0 = milestone (same day). */
-export function addWorkingDays(start: Date, days: number, cal: Cal, unit: 'd' | 'ed' = 'd'): Date {
+export function addWorkingDays(start: Date, days: number, cal: Cal, unit: DurUnit = 'd', hoursPerDay = 8): Date {
+  if (unit === 'h') return addWorkingDays(start, durationDays(days, 'h', hoursPerDay), cal, 'd')
   if (unit === 'ed') return new Date(start.getTime() + Math.max(0, days - 1) * DAY)
   if (days <= 0) return nextWorking(start, cal)
   const x = nextWorking(start, cal)
@@ -156,6 +175,7 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
   )
   if (!rows.length) return { updated: 0, cycles: [], errors: [], criticalPath: [] }
 
+  const hpd = hoursPerDaySetting()
   const byId = new Map(rows.map((r) => [r.id, r]))
   const ids = new Set(byId.keys())
   const deps = all<Dep>(
@@ -222,7 +242,7 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
     if (r.schedule_mode === 'manual' && r.computed_start) {
       // manual rows are never moved — fixed anchors their successors use
       const s = parse(r.computed_start)
-      const e = r.computed_end ? parse(r.computed_end) : addWorkingDays(s, r.duration ?? 1, cal, r.duration_unit as 'd')
+      const e = r.computed_end ? parse(r.computed_end) : addWorkingDays(s, r.duration ?? 1, cal, r.duration_unit as DurUnit, hpd)
       start.set(id, s); end.set(id, e)
       continue
     }
@@ -275,7 +295,7 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
 
     s = nextWorking(s, cal)
     const dur = r.is_milestone ? 0 : (r.duration ?? 1)
-    const e = addWorkingDays(s, dur, cal, r.duration_unit as 'd' | 'ed')
+    const e = addWorkingDays(s, dur, cal, r.duration_unit as DurUnit, hpd)
     start.set(id, s); end.set(id, e)
     run(
       'UPDATE row SET computed_start=?, computed_end=?, schedule_error=NULL, schedule_rev=schedule_rev+1, updated_at=? WHERE id=?',
@@ -340,7 +360,7 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
         case 'SS': { // starts are tied: LS_pred = LS_succ - lag
           if (sLS) {
             const ls = shift(sLS, -d.lag, cal, unit)
-            cand = addWorkingDays(ls, dur, cal, r.duration_unit as 'd' | 'ed')
+            cand = addWorkingDays(ls, dur, cal, r.duration_unit as DurUnit, hpd)
           }
           break
         }
@@ -350,7 +370,7 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
         case 'SF': { // successor finishes before predecessor starts
           if (sLF) {
             const ls = shift(sLF, -d.lag, cal, unit)
-            cand = addWorkingDays(ls, dur, cal, r.duration_unit as 'd' | 'ed')
+            cand = addWorkingDays(ls, dur, cal, r.duration_unit as DurUnit, hpd)
           }
           break
         }
@@ -430,7 +450,10 @@ export function clearMonthLabels(workbookId: number, prefix: string): number {
 
 export function syncMonthLabels(workbookId: number): number {
   const cfg = monthLabelConfig()
-  if (!cfg.enabled) return 0
+  // No prefix, no auto month label: an unprefixed stamp (bare "dec-2026")
+  // would be indistinguishable from a hand-made label, so the feature only
+  // acts when a prefix marks its territory.
+  if (!cfg.enabled || !cfg.prefix) return 0
   const managed = new RegExp(`^${cfg.prefix ? cfg.prefix + '-' : ''}(${MONTHS.join('|')})-\\d{4}$`)
   const rows = all<{ id: number; computed_start: string | null; computed_end: string | null }>(
     `SELECT r.id, r.computed_start, r.computed_end FROM row r JOIN sheet s ON s.id=r.sheet_id

@@ -199,8 +199,11 @@ the same day. Weekends are non-working by default; admin holidays are
 calendar exceptions (a weekend can also be marked working).
 
 ### `PATCH /api/rows/:id/schedule`
-Body any of `{ start, end, duration, mode: auto|manual, preview? }`.
-- Editing `end` with a `start` derives `duration` (inclusive working days).
+Body any of `{ start, end, duration, durationUnit: d|ed|h, mode: auto|manual, preview? }`.
+- Editing `end` with a `start` derives `duration` (inclusive working days)
+  and returns the row to day units.
+- `durationUnit: "h"` stores the estimate in hours; the calendar span uses
+  the admin working-day length (12h at 8h/day → 2 days). Unknown units → **400**.
 - `end` before `start` → **400**.
 - `preview: true` computes the blast radius without writing.
 
@@ -403,7 +406,8 @@ route below requires the session cookie from login (else 401).
 | Route | What it does |
 |---|---|
 | `GET/PUT /api/admin/required-fields` | Runtime override of mandatory-at-creation fields (see above) |
-| `GET/PUT /api/admin/month-labels` | Auto month labels: `{ enabled, prefix, basis: "start"\|"end" }`. On, every task/subtask carries a label for its START month by default (start `2026-12-01` → `dec-2026`, or `pan-dec-2026` with prefix `pan`; basis `end` buckets by due month instead); the label follows the date on reschedule; prefix or basis switch re-stamps; hand-added labels untouched. Prefix: lowercase/digits/hyphens, ≤20 chars |
+| `GET/PUT /api/admin/month-labels` | Auto month labels: `{ enabled, prefix, basis: "start"\|"end" }`. On, every task/subtask carries a label for its START month by default (start `2026-12-01` → `dec-2026`, or `pan-dec-2026` with prefix `pan`; basis `end` buckets by due month instead); the label follows the date on reschedule; prefix or basis switch re-stamps; hand-added labels untouched. **A prefix is required — with no prefix nothing is stamped** (and clearing it strips old stamps). Prefix: lowercase/digits/hyphens, ≤20 chars |
+| `GET/PUT /api/admin/work-hours` | `{ hoursPerDay: 1–24 }` (default 8) — the working-day length that hour durations convert against; saving recomputes the schedule |
 | `GET /api/admin/jira-connection` | Connection state, token redacted to a fingerprint |
 | `PUT /api/admin/jira-connection` | Update URL/project/PAT (write-only) |
 | `POST /api/admin/jira-connection/test` | Verify without storing |

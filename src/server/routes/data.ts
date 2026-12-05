@@ -9,6 +9,8 @@ import { isDemo } from './demo.ts'
 import { compileRow, type JiraOp, type SkipReport } from '../jira/compile.ts'
 import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
 import { requiredFor } from './mutate.ts'
+import { status } from '../jira/credential.ts'
+import { ensureWorkbook } from '../workbook.ts'
 import { MAPPING, MAPPING_BY_LEVEL } from '../../../config/jira.mapping.ts'
 
 type RowRec = {
@@ -244,7 +246,7 @@ function hydrate(r: RowRec) {
   return {
     id: r.id, sheetId: r.sheet_id, level: r.level, parentId: r.parent_row_id,
     serial: r.serial, summary: r.summary, description: r.description,
-    issueKey: r.issue_key, stage: r.stage, blocked: !!r.blocked,
+    issueKey: r.issue_key, stage: r.stage, statusName: r.status_name, blocked: !!r.blocked,
     duration: r.duration, durationUnit: r.duration_unit, scheduleMode: r.schedule_mode,
     start: r.computed_start, end: r.computed_end,
     slack: r.total_slack, critical: !!r.on_critical_path, scheduleError: r.schedule_error,
@@ -386,12 +388,18 @@ export function gatherPushOps(filter: { rowId?: number | null; sheetId?: number 
 export function registerData(app: FastifyInstance) {
   /** Everything the shell needs in one call. */
   app.get('/api/app/bootstrap', async () => {
-    const wb = get<{ id: number; name: string; jira_project_key: string; pipeline: string; commit_config: string }>(
+    let wb = get<{ id: number; name: string; jira_project_key: string; pipeline: string; commit_config: string }>(
       'SELECT id,name,jira_project_key,pipeline,commit_config FROM workbook ORDER BY position, id LIMIT 1',
     )
-    if (!wb) return { demo: isDemo(), workbook: null }
-    const sheets = all<{ id: number; name: string; short_code: string | null; epic_issue_key: string | null; color: string | null; position: number }>(
-      'SELECT id,name,short_code,epic_issue_key,color,position FROM sheet WHERE workbook_id=? AND archived_at IS NULL ORDER BY position',
+    if (!wb) {
+      if (!status().configured || isDemo()) return { demo: isDemo(), workbook: null }
+      ensureWorkbook()
+      wb = get<{ id: number; name: string; jira_project_key: string; pipeline: string; commit_config: string }>(
+        'SELECT id,name,jira_project_key,pipeline,commit_config FROM workbook ORDER BY position, id LIMIT 1',
+      )!
+    }
+    const sheets = all<{ id: number; name: string; short_code: string | null; epic_issue_key: string | null; color: string | null; position: number; component_id: string | null; component_name: string | null }>(
+      'SELECT id,name,short_code,epic_issue_key,color,position,component_id,component_name FROM sheet WHERE workbook_id=? AND archived_at IS NULL ORDER BY position',
       wb.id,
     ).map((s) => {
       // COALESCE because SUM() over zero rows is NULL, which rendered as "null/0".
@@ -498,7 +506,7 @@ export function registerData(app: FastifyInstance) {
       const cat = stage === 'to_start' ? 'new'
         : ['done', 'testing_done', 'automation_done'].includes(stage) ? 'done' : 'indeterminate'
       run(
-        'UPDATE row SET stage=?, status_name=?, status_category=?, updated_at=? WHERE id=?',
+        "UPDATE row SET stage=?, status_name=?, status_category=?, sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?",
         stage, stage.replace(/_/g, ' '), cat, now(), id,
       )
 
@@ -654,10 +662,10 @@ export function registerData(app: FastifyInstance) {
             error: { code: 'empty_summary', message: 'Jira rejects an empty summary, so it cannot be cleared.' },
           })
         }
-        run('UPDATE row SET summary=?, updated_at=? WHERE id=?', s, now(), id)
+        run("UPDATE row SET summary=?, sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?", s, now(), id)
       }
       if (req.body?.description !== undefined) {
-        run('UPDATE row SET description=?, updated_at=? WHERE id=?', req.body.description, now(), id)
+        run("UPDATE row SET description=?, sync_state=CASE WHEN issue_key IS NULL THEN sync_state ELSE 'local' END, updated_at=? WHERE id=?", req.body.description, now(), id)
       }
       return { ok: true }
     },
@@ -746,7 +754,31 @@ export function registerData(app: FastifyInstance) {
     `SELECT r.id, r.summary, r.sheet_id, r.bar_color FROM row r JOIN sheet s ON s.id=r.sheet_id
        WHERE s.workbook_id=? AND r.level='feat' AND r.deleted_at IS NULL ORDER BY s.position, r.position`, wbId)
 
-  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string; commit?: string } }>(
+  const descendantIds = (rootId: number) => {
+    const links = all<{ id: number; parent_row_id: number | null }>(
+      'SELECT id, parent_row_id FROM row WHERE deleted_at IS NULL',
+    )
+    const kids = new Map<number, number[]>()
+    for (const r of links) {
+      if (!r.parent_row_id) continue
+      const list = kids.get(r.parent_row_id) ?? []
+      list.push(r.id)
+      kids.set(r.parent_row_id, list)
+    }
+    const keep = new Set<number>()
+    const stack = [rootId]
+    while (stack.length) {
+      const id = stack.pop()!
+      for (const c of kids.get(id) ?? []) {
+        if (keep.has(c)) continue
+        keep.add(c)
+        stack.push(c)
+      }
+    }
+    return keep
+  }
+
+  app.get<{ Querystring: { labels?: string; owners?: string; sheetId?: string; sheetIds?: string; featIds?: string; pinned?: string; commit?: string; epicId?: string } }>(
     '/api/board',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -768,6 +800,11 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate))
       if (selectedNone) rows = []
       else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
+      const epicId = Number(req.query.epicId ?? 0)
+      if (Number.isInteger(epicId) && epicId > 0) {
+        const keep = descendantIds(epicId)
+        rows = rows.filter((r) => keep.has(r.id))
+      }
       // FEAT scoping, same sentinel semantics: -1 = explicitly none.
       const fRaw = (req.query.featIds ?? '').split(',').map(Number)
       if (fRaw.includes(-1)) rows = []
@@ -830,7 +867,7 @@ export function registerData(app: FastifyInstance) {
   )
 
   /** Gantt (§8.5). scope=sheet|global; FEAT-activity rollup for global. */
-  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; scope?: string; pull?: string; committedOnly?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; epicId?: string } }>(
     '/api/gantt',
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
@@ -845,6 +882,13 @@ export function registerData(app: FastifyInstance) {
           : `SELECT r.* FROM row r WHERE r.sheet_id=? AND r.deleted_at IS NULL ORDER BY r.position`,
         scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
       ).map(hydrate))
+
+      const ganttEpic = Number(req.query.epicId ?? 0)
+      if (Number.isInteger(ganttEpic) && ganttEpic > 0) {
+        const keep = descendantIds(ganttEpic)
+        keep.add(ganttEpic)
+        rows = rows.filter((r) => keep.has(r.id))
+      }
 
       // FEAT ancestor of any row — needed to lift dependencies when rolling up
       const parentOf = new Map(rows.map((r) => [r.id, r.parentId]))

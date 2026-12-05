@@ -78,7 +78,7 @@ function restoreFilters() {
 }
 
 const S = {
-  boot: null, view: 'sheet', sheetId: null, rows: [], collapsed: new Set(),
+  boot: null, view: 'sheet', sheetId: null, focusEpicId: null, boardEpicId: null, treeLoaded: new Set(), sheetRows: {}, rows: [], collapsed: new Set(),
   ganttColor: 'feat', ganttZoom: 'week',   // colour follows scope: per FEAT in one epic, per EPIC in the rollup
   showDeps: true, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
@@ -89,7 +89,7 @@ const S = {
 }
 
 /* ---------- chips ---------- */
-function stageChip(stage, blocked, gateLocked) {
+function stageChip(stage, blocked, gateLocked, statusName) {
   const s = stage ?? 'to_start'
   const n = el('span', 'stage')
   if (blocked) {
@@ -99,17 +99,24 @@ function stageChip(stage, blocked, gateLocked) {
     n.style.color = 'var(--blocked-fg)'
     n.style.borderColor = 'var(--blocked-br)'
     n.append(el('span', null, '⛔'), el('span', null, 'Blocked'))
-    const sub = el('span', null, `· ${STAGE_LABEL[s] ?? s}`)
+    const sub = el('span', null, `· ${jiraStatusLabel(s, statusName)}`)
     sub.style.opacity = '0.75'
     n.append(sub)
   } else {
     n.style.background = `var(--s-${s}-bg)`; n.style.color = `var(--s-${s}-fg)`
     n.style.borderColor = `var(--s-${s}-br, var(--border))`
-    n.append(el('span', null, STAGE_ICON[s] ?? '○'), el('span', null, STAGE_LABEL[s] ?? s))
+    n.append(el('span', null, STAGE_ICON[s] ?? '○'), el('span', null, jiraStatusLabel(s, statusName)))
   }
   if (gateLocked) { const l = el('span', 'lock', '🔒'); l.title = 'Close gate: needs a Gerrit or design link'; n.append(l) }
   return n
 }
+function jiraStatusLabel(stage, statusName) {
+  const pipeline = (stage ?? '').replace(/_/g, ' ')
+  const name = (statusName ?? '').trim()
+  if (name && name.toLowerCase() !== pipeline) return name
+  return STAGE_LABEL[stage] ?? name ?? pipeline
+}
+const KIND_LABEL = { epic: 'EPIC', feat: 'FEAT', task: 'TASK', bug: 'BUG', subtask: 'SUB' }
 function commitChip(v) {
   const b = el('button', 'cmt ' + (v === 1 ? 'yes' : v === 0 ? 'no' : 'blank'), v === 1 ? '✓' : v === 0 ? '○' : '')
   b.title = v === 1 ? 'Committed — click to defer' : v === 0 ? 'Deferred — click to clear to blank' : 'Blank — click to commit'
@@ -356,13 +363,15 @@ async function boot() {
   $('#wbname').textContent = S.boot.workbook.name
   $('#wbkey').textContent = S.boot.workbook.projectKey
   S.sheetId = S.boot.sheets[0]?.id ?? null
+  await loadComponentEpics()
   restoreFilters()
   // An epic selection referencing deleted sheets would silently blank the
   // boards — drop stale ids instead.
   S.epicSel = new Set([...S.epicSel].filter((id) => S.boot.sheets.some((x) => x.id === id)))
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
-  await go('kanban')   // the board is the first thing you see; sheets are one click away
+  const componentSheets = S.boot.sheets.some((s) => s.component_id)
+  await go(componentSheets ? 'sheet' : 'kanban')
 }
 
 function applyRailCollapse() {
@@ -379,8 +388,93 @@ function toggleRail() {
   applyRailCollapse()
 }
 
+function renderComponentTabs() {
+  const bar = $('#comptabs')
+  if (!bar) return
+  bar.hidden = true
+  bar.innerHTML = ''
+}
+
+async function loadComponentEpics() {
+  const comps = (S.boot?.sheets ?? []).filter((s) => s.component_id)
+  await Promise.all(comps.map(async (s) => {
+    try { S.sheetRows[s.id] = (await api(`/api/sheets/${s.id}/rows`)).rows }
+    catch { S.sheetRows[s.id] = [] }
+  }))
+}
+
+function epicUnder(r, rootId, rows) {
+  for (let p = r.parentId, guard = 0; p && guard < 12; guard++) {
+    if (p === rootId) return true
+    p = rows.find((x) => x.id === p)?.parentId
+  }
+  return false
+}
+
+function componentTree(s, q) {
+  const wrap = el('div', 'comptree')
+  const foldKey = 'sheet:' + s.id
+  const folded = S.collapsed.has(foldKey)
+  const head = el('div', 'comphead')
+  const tw = el('button', 'tw', folded ? '▸' : '▾')
+  tw.title = folded ? 'Expand' : 'Collapse'
+  tw.onclick = (e) => {
+    e.stopPropagation()
+    S.collapsed.has(foldKey) ? S.collapsed.delete(foldKey) : S.collapsed.add(foldKey)
+    renderRail()
+  }
+  const name = el('button', 'nm', s.name)
+  name.title = s.name
+  name.onclick = () => { S.sheetId = s.id; go('sheet') }
+  name.oncontextmenu = (e) => { e.preventDefault(); sheetMenu(name, s) }
+  const plus = el('button', 'add', '+')
+  plus.title = 'Add an epic'
+  plus.onclick = (e) => {
+    e.stopPropagation()
+    S.sheetId = s.id
+    popover(plus, (p, close) => {
+      const add = (label, fn) => { const b = el('button', null, label); b.onclick = () => { close(); fn() }; p.append(b) }
+      add('New epic', () => newEpicDialog())
+      add('Pull existing epic', () => pullEpicDialog())
+    })
+  }
+  head.append(tw, name, plus)
+  wrap.append(head)
+  if (!folded) {
+    let epics = (S.sheetRows[s.id] ?? []).filter((r) => r.level === 'epic')
+    if (q && !s.name.toLowerCase().includes(q)) {
+      epics = epics.filter((r) => `${r.summary} ${r.issueKey ?? ''}`.toLowerCase().includes(q))
+    }
+    for (const r of epics) {
+      const on = (S.focusEpicId === r.id && S.view === 'sheet')
+        || (S.boardEpicId === r.id && (S.view === 'kanban' || S.view === 'gantt'))
+      const block = el('div', 'epblock')
+      const b = el('button', 'epitem' + (on ? ' active' : ''))
+      b.append(el('span', 't', r.summary), el('span', 'key', r.issueKey ?? ''))
+      b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; go('sheet') }
+      const acts = el('div', 'epacts')
+      for (const [label, view] of [['⊞ Kanban', 'kanban'], ['▭ Gantt', 'gantt']]) {
+        const btn = el('button', 'tb mini', label)
+        btn.title = `${label.slice(2)} for ${r.summary}`
+        btn.onclick = (e) => {
+          e.stopPropagation()
+          S.sheetId = s.id
+          S.focusEpicId = r.id
+          S.boardEpicId = r.id
+          go(view)
+        }
+        acts.append(btn)
+      }
+      block.append(b, acts)
+      wrap.append(block)
+    }
+  }
+  return wrap
+}
+
 function renderRail() {
   applyRailCollapse()
+  renderComponentTabs()
   const box = $('#sheets'); box.innerHTML = ''
   const all = S.boot.sheets
   const q = (S.sheetFilter ?? '').trim().toLowerCase()
@@ -414,15 +508,24 @@ function renderRail() {
     box.append(el('div', 'empty', `No epic matches "${S.sheetFilter}"`))
   }
   for (const s of shown) {
+    if (s.component_id) {
+      if (q && !`${s.name}`.toLowerCase().includes(q)) {
+        const hit = (S.sheetRows[s.id] ?? []).some((r) => r.level === 'epic' && `${r.summary} ${r.issueKey ?? ''}`.toLowerCase().includes(q))
+        if (!hit) continue
+      }
+      box.append(componentTree(s, q))
+      continue
+    }
     const wrap = el('div')
     const scoped = S.view === 'sheet' || ((S.view === 'gantt' || S.view === 'kanban') && S.epicSel.size === 1 && S.epicSel.has(s.id))
     const b = el('button', 'sheetitem' + (s.id === S.sheetId && scoped ? ' active' : ''))
+    if (s.component_id) { b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(s.id === S.sheetId && scoped)) }
     const nm = el('div', 'nm')
     nm.append(el('span', 't', s.name))
     if (s.dirty) nm.append(el('span', 'badge', `⇧${s.dirty}`))
     const meta = el('div', 'meta')
-    meta.append(el('span', 'key', s.epic_issue_key ?? '—'))
-    meta.append(stageChip(s.stage, false, false))
+    meta.append(el('span', 'key', s.component_id ? 'component' : (s.epic_issue_key ?? '—')))
+    if (!s.component_id) meta.append(stageChip(s.stage, false, false))
     meta.append(el('span', null, `${s.done}/${s.total}`))
     if (s.overdue) {
       const o = el('span', 'chip late', `⚠${s.overdue}`)
@@ -458,7 +561,7 @@ function renderRail() {
   for (const [id, ic, label] of [['commit', '◫', 'Commit board'], ['kanban', '⊞', 'Kanban'], ['pinned', '📌', 'Pinned board'], ['gantt', '▭', 'Gantt'], ['git', '⎇', 'Git dashboard'], ['admin', '🛡', 'Admin dashboard']]) {
     const b = el('button', 'navbtn' + (S.view === id ? ' active' : ''))
     b.append(el('span', 'ic', ic), el('span', null, label))
-    b.onclick = () => go(id)
+    b.onclick = () => { if (id === 'kanban' || id === 'gantt') S.boardEpicId = null; go(id) }
     foot.append(b)
   }
 }
@@ -468,10 +571,10 @@ function sheetMenu(anchor, s) {
     p.append(el('div', 'hd', s.name))
     const add = (label, fn) => { const b = el('button', null, label); b.onclick = () => { close(); fn() }; p.append(b) }
     add('Open sheet', () => { S.sheetId = s.id; go('sheet') })
-    add('Gantt for this epic', () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('gantt') })
-    add('Rename epic…', () => modal((m, c) => {
-      m.append(el('h3', null, 'Rename epic'))
-      m.append(el('div', 'step', 'Renames the sheet and its epic row together.'))
+    add(s.component_id ? 'Gantt for this component' : 'Gantt for this epic', () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('gantt') })
+    add(s.component_id ? 'Rename component…' : 'Rename epic…', () => modal((m, c) => {
+      m.append(el('h3', null, s.component_id ? 'Rename component' : 'Rename epic'))
+      m.append(el('div', 'step', s.component_id ? 'Renames this component sheet. Epics under it stay put.' : 'Renames the sheet and its epic row together.'))
       const i = el('input'); i.value = s.name
       m.append(i)
       const a = el('div', 'acts'); const x = el('button', 'tb', 'Cancel'); x.onclick = c
@@ -480,7 +583,7 @@ function sheetMenu(anchor, s) {
       a.append(x, y); m.append(a)
     }))
     p.append(el('div', 'sep'))
-    add('Delete epic…', () => modal((m, c) => {
+    add(s.component_id ? 'Delete component…' : 'Delete epic…', () => modal((m, c) => {
       m.append(el('h3', null, `Delete "${s.name}"?`))
       m.append(el('div', 'note err', `This removes the sheet and all ${s.total} rows under it from the local database. Irreversible.`))
       const a = el('div', 'acts'); const x = el('button', 'tb', 'Cancel'); x.onclick = c
@@ -518,6 +621,7 @@ async function go(view) {
 async function reload() {
   S.boot = await api('/api/app/bootstrap')
   if (!S.sheetId) S.sheetId = S.boot.sheets[0]?.id ?? null
+  await loadComponentEpics()
   renderRail()
   await go(S.view)
 }
@@ -538,31 +642,58 @@ function topbar(items) {
 
 /* ======================= SHEET ======================= */
 async function viewSheet() {
-  if (!S.sheetId) { $('#view').innerHTML = '<div class="empty">No epics yet — use + in the rail.</div>'; return }
+  if (!S.sheetId) { $('#view').innerHTML = '<div class="empty">No components yet — use + in the rail to accept one from Jira.</div>'; return }
   const sheet = S.boot.sheets.find((s) => s.id === S.sheetId)
   if (!sheet) { S.sheetId = S.boot.sheets[0]?.id ?? null; return viewSheet() }
-  const { rows } = await api(`/api/sheets/${S.sheetId}/rows`)
+  let { rows } = await api(`/api/sheets/${S.sheetId}/rows`)
   S.rows = rows
-  const epicRow = rows.find((r) => r.level === 'epic')
+  S.sheetRows[S.sheetId] = rows
+  const isComponent = !!sheet.component_id
+  let epicFocus = null
+  if (isComponent) {
+    epicFocus = rows.find((r) => r.id === S.focusEpicId && r.level === 'epic') ?? null
+    if (!epicFocus) {
+      epicFocus = rows.find((r) => r.level === 'epic') ?? null
+      S.focusEpicId = epicFocus?.id ?? null
+    }
+    if (epicFocus?.issueKey && !S.treeLoaded.has(epicFocus.id)) {
+      try {
+        const pulled = await api(`/api/rows/${epicFocus.id}/pull-tree`, { method: 'POST' })
+        S.treeLoaded.add(epicFocus.id)
+        if (pulled.created) {
+          rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
+          S.rows = rows
+          S.sheetRows[S.sheetId] = rows
+          epicFocus = rows.find((r) => r.id === epicFocus.id) ?? epicFocus
+          toast(`Pulled ${pulled.feats} FEATs, ${pulled.tasks} tasks, ${pulled.bugs ?? 0} bugs, ${pulled.subtasks} subtasks from Jira`)
+        }
+      } catch (e) { toast(e.message, 'err') }
+    }
+  }
+  const epicRow = isComponent ? epicFocus : rows.find((r) => r.level === 'epic')
   const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
   const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
 
   topbar([
-    sheet.name, { el: el('span', 'ekey', sheet.epic_issue_key ?? 'not in Jira') }, 'spacer',
+    epicFocus ? epicFocus.summary : sheet.name,
+    { el: el('span', 'ekey', epicFocus ? (epicFocus.issueKey ?? 'not in Jira') : (isComponent ? 'Jira component' : (sheet.epic_issue_key ?? 'not in Jira'))) },
+    'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
-    { label: '⊞ Kanban', onClick: () => { S.epicSel = new Set([S.sheetId]); go('kanban') } },
-    { label: '▭ Gantt', onClick: () => { S.epicSel = new Set([S.sheetId]); go('gantt') } },
+    { label: '⊞ Kanban', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('kanban') } },
+    { label: '▭ Gantt', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e) },
   ])
 
-  const ep = $('#epic'); ep.hidden = false; ep.innerHTML = ''
+  const ep = $('#epic'); ep.innerHTML = ''
+  if (isComponent) ep.hidden = true
+  else { ep.hidden = false }
   const l1 = el('div', 'l1')
-  l1.append(el('span', 'key', sheet.epic_issue_key ?? '—'))
+  l1.append(el('span', 'key', isComponent ? (sheet.component_name || 'component') : (sheet.epic_issue_key ?? '—')))
   const h = el('h2', null, sheet.name)
   h.title = 'Double-click to rename'; h.style.cursor = 'text'
   h.ondblclick = () => sheetMenu(h, sheet)
   l1.append(h)
-  if (epicRow) {
+  if (!isComponent && epicRow) {
     const sc = stageChip(epicRow.stage, epicRow.blocked, false)
     sc.style.cursor = 'pointer'; sc.onclick = (e) => stageMenu(e.currentTarget, epicRow)
     l1.append(sc)
@@ -612,7 +743,7 @@ async function viewSheet() {
   }
   ep.append(l1)
   const l2 = el('div', 'l2')
-  l2.append(el('span', null, `${rows.filter((r) => r.level === 'feat').length} FEAT · ${rows.filter((r) => r.level === 'task').length} TASK · ${rows.filter((r) => r.level === 'subtask').length} SUBTASK`))
+  l2.append(el('span', null, `${isComponent ? rows.filter((r) => r.level === 'epic').length + ' EPIC · ' : ''}${rows.filter((r) => r.level === 'feat').length} FEAT · ${rows.filter((r) => r.level === 'task').length} TASK · ${rows.filter((r) => r.level === 'subtask').length} SUBTASK`))
   l2.append(el('span', null, `${sheet.committed} committed`))
   if (epicRow?.start) l2.append(el('span', null, `${epicRow.start} → ${epicRow.end}`))
   const late = rows.filter((r) => r.overdue)
@@ -646,18 +777,25 @@ async function viewSheet() {
   thead.append(htr); t.append(thead)
   const tb = el('tbody')
   const visible = (r) => { let p = r.parentId; while (p) { if (S.collapsed.has(p)) return false; p = rows.find((x) => x.id === p)?.parentId } return true }
-  for (const r of rows) if (visible(r)) tb.append(rowTr(r, rows, custom))
+  const gridRows = isComponent
+    ? (epicFocus ? rows.filter((r) => r.id !== epicFocus.id && epicUnder(r, epicFocus.id, rows)) : [])
+    : rows
+  for (const r of gridRows) if (visible(r)) tb.append(rowTr(r, rows, custom))
   t.append(tb)
 
   const wrap = el('div'); wrap.append(t)
-  const addBar = el('div', 'inline'); addBar.style.padding = '6px 10px'
-  if (epicRow) {
+  if (epicRow && (!isComponent || epicFocus)) {
+    const addBar = el('div', 'inline'); addBar.style.padding = '6px 10px'
     const b = el('button', 'addrow', '+ Add FEAT')
     b.onclick = () => addRow('feat', epicRow.id)
     addBar.append(b)
+    wrap.append(addBar)
   }
-  wrap.append(addBar)
+  if (isComponent && !epicFocus) {
+    wrap.append(el('div', 'empty', 'No epics yet. Use + next to the component in the left pane.'))
+  }
   $('#view').innerHTML = ''; $('#view').append(wrap)
+  renderRail()
 }
 
 function rowTr(r, rows, custom = []) {
@@ -668,7 +806,9 @@ function rowTr(r, rows, custom = []) {
   const gateLocked = ['in_progress', 'testing_pending'].includes(r.stage)
     && r.level !== 'epic' && !((r.values?.links ?? []).length)
   let depth = 0
-  for (let p = r.parentId, guard = 0; p && guard < 10; guard++) {
+  const root = S.focusEpicId
+  if (!root && S.boot.sheets.find((s) => s.id === r.sheetId)?.component_id) depth = 1
+  for (let p = r.parentId, guard = 0; p && p !== root && guard < 10; guard++) {
     depth++
     p = rows.find((x) => x.id === p)?.parentId
   }
@@ -680,6 +820,7 @@ function rowTr(r, rows, custom = []) {
   const tw = el('span', 'tw', hasKids ? (S.collapsed.has(r.id) ? '▸' : '▾') : '')
   if (hasKids) tw.onclick = () => { S.collapsed.has(r.id) ? S.collapsed.delete(r.id) : S.collapsed.add(r.id); viewSheet() }
   tree.append(tw)
+  if (KIND_LABEL[r.level]) tree.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   const dot = el('span', 'bar-dot'); dot.style.background = featColorVar(r); tree.append(dot)
   if (r.spawnTemplate) { const s = el('span', null, '⤷'); s.title = `auto-created ${r.spawnTemplate} ticket`; tree.append(s) }
   const txt = el('span', null, r.summary)
@@ -710,7 +851,7 @@ function rowTr(r, rows, custom = []) {
   }
   tr.append(k)
 
-  const st = el('td'); const sc = stageChip(r.stage, r.blocked, gateLocked)
+  const st = el('td'); const sc = stageChip(r.stage, r.blocked, gateLocked, r.statusName)
   sc.style.cursor = 'pointer'; sc.onclick = (e) => stageMenu(e.currentTarget, r); st.append(sc); tr.append(st)
 
 
@@ -751,8 +892,9 @@ function rowTr(r, rows, custom = []) {
   if (r.critical) { endTd.classList.add('critmark'); endTd.title = 'On the critical path' }
 
   const pv = r.values?.priority?.value
-  const pt = el('td'); const pbtn = el('button', 'chip' + (pv ? '' : ' blank'), pv ? `${PRI_ICON[pv]} ${pv}` : '—')
-  pbtn.onclick = (e) => pickOne(e.currentTarget, 'Priority', PRIORITIES.map((x) => [x, `${PRI_ICON[x]} ${x}`]), pv, (v) => setCell(r, 'priority', v ? { id: v, value: v } : null))
+  const pt = el('td'); const pbtn = el('button', 'chip' + (pv ? '' : ' blank'), pv ? `${PRI_ICON[pv] ? PRI_ICON[pv] + ' ' : ''}${pv}` : '—')
+  const priChoices = [...new Set([...PRIORITIES, 'Blocker - P0', 'Critical - P1', 'Major - P2', 'Minor - P3', 'Trivial - P4', pv].filter(Boolean))]
+  pbtn.onclick = (e) => pickOne(e.currentTarget, 'Priority', priChoices.map((x) => [x, `${PRI_ICON[x] ? PRI_ICON[x] + ' ' : ''}${x}`]), pv, (v) => setCell(r, 'priority', v ? { id: v, value: v } : null))
   pt.append(pbtn); tr.append(pt)
 
   const kpis = (r.values?.kpi_alignment ?? []).map((x) => x.id).join(', ')
@@ -1275,7 +1417,119 @@ function rowMenu(anchor, r, rows) {
         y.onclick = async () => { c(); await guard(() => api(`/api/rows/${r.id}`, { method: 'DELETE' }), 'Deleted'); await refresh() }
         a.append(x, y); m.append(a)
       })
-    }, { disabled: r.level === 'epic', title: r.level === 'epic' ? 'Delete the epic from the rail instead' : '' })
+    }, {
+      disabled: r.level === 'epic' && !S.boot.sheets.find((s) => s.id === r.sheetId)?.component_id,
+      title: r.level === 'epic' && !S.boot.sheets.find((s) => s.id === r.sheetId)?.component_id
+        ? 'Delete the epic from the rail instead' : '',
+    })
+  })
+}
+
+/** Create form is the Jira Epic createmeta: every field that project marks required. */
+async function newEpicDialog() {
+  const sheet = S.boot.sheets.find((s) => s.id === S.sheetId)
+  let form
+  try {
+    form = await api('/api/jira/epic-form?component=' + encodeURIComponent(sheet?.component_name || sheet?.name || ''))
+  } catch (e) { toast(e.message, 'err'); return }
+  modal((m, close) => {
+    m.append(el('h3', null, 'New epic'))
+    m.append(el('div', 'step', `Required by Jira for an Epic in this project. It is created under ${sheet?.name ?? 'this component'}.`))
+    const inputs = {}
+    for (const f of form.fields) {
+      m.append(el('label', null, f.label + (f.required ? ' *' : '')))
+      let input
+      if (f.type === 'select') {
+        input = el('select')
+        input.style.width = '100%'
+        const blank = el('option', null, '')
+        blank.value = ''
+        input.append(blank)
+        for (const o of f.options ?? []) {
+          const opt = el('option', null, o)
+          opt.value = o
+          if (o === f.value) opt.selected = true
+          input.append(opt)
+        }
+      } else if (f.type === 'text') {
+        input = el('textarea')
+        input.value = f.value ?? ''
+      } else {
+        input = el('input')
+        input.value = f.value ?? ''
+      }
+      inputs[f.key] = input
+      m.append(input)
+    }
+    const a = el('div', 'acts')
+    const c = el('button', 'tb', 'Cancel'); c.onclick = close
+    const y = el('button', 'tb primary', 'Create')
+    y.onclick = async () => {
+      const fields = {}
+      for (const f of form.fields) {
+        const v = (inputs[f.key].value ?? '').trim()
+        if (f.required && !v) return toast(`${f.label} is required.`, 'err')
+        if (!v || f.key === 'summary' || f.key === 'description') continue
+        fields[f.key] = f.key === 'priority' ? { id: v.toLowerCase().replace(/\W+/g, '-'), value: v } : v
+      }
+      const summary = (inputs.summary?.value ?? '').trim()
+      if (!summary) return toast('Summary is required.', 'err')
+      close()
+      const created = await guard(() => api('/api/rows', {
+        method: 'POST',
+        body: {
+          sheetId: S.sheetId, level: 'epic', summary,
+          description: inputs.description?.value ?? '',
+          fields,
+        },
+      }), 'Epic created')
+      if (created?.id) S.focusEpicId = created.id
+      S.collapsed.delete('sheet:' + S.sheetId)
+      await reload()
+    }
+    a.append(c, y); m.append(a)
+  })
+}
+
+function pullEpicDialog() {
+  const sheet = S.boot.sheets.find((s) => s.id === S.sheetId)
+  const comp = sheet?.component_name || sheet?.name || ''
+  modal((m, close) => {
+    m.append(el('h3', null, 'Pull existing epic'))
+    m.append(el('div', 'step', `Epics in Jira whose component is ${comp}. Pick one to place it under this component.`))
+    const q = el('input'); q.placeholder = 'Search summary or key'
+    const list = el('div')
+    list.style.cssText = 'max-height:280px;overflow:auto;margin-top:8px'
+    m.append(q, list)
+    const paint = (epics) => {
+      list.innerHTML = ''
+      if (!epics.length) { list.append(el('div', 'note', 'No matching epics.')); return }
+      for (const e of epics) {
+        const b = el('button', 'tb')
+        b.style.cssText = 'display:block;width:100%;text-align:left;margin:4px 0'
+        b.append(el('div', null, e.summary), el('div', 'hint', `${e.key}${e.status ? ' · ' + e.status : ''}`))
+        b.onclick = async () => {
+          close()
+          const created = await guard(() => api('/api/rows', {
+            method: 'POST',
+            body: { sheetId: S.sheetId, level: 'epic', summary: e.summary, description: e.description || '', issueKey: e.key },
+          }), 'Epic pulled')
+          if (created?.id) S.focusEpicId = created.id
+          S.collapsed.delete('sheet:' + S.sheetId)
+          await reload()
+        }
+        list.append(b)
+      }
+    }
+    const run = async () => {
+      try { paint((await api(`/api/jira/epics?component=${encodeURIComponent(comp)}&q=${encodeURIComponent(q.value)}`)).epics) }
+      catch (err) { list.innerHTML = ''; list.append(el('div', 'note err', err.message)) }
+    }
+    q.oninput = () => { clearTimeout(q._t); q._t = setTimeout(run, 250) }
+    const a = el('div', 'acts')
+    const c = el('button', 'tb', 'Close'); c.onclick = close
+    a.append(c); m.append(a)
+    run()
   })
 }
 
@@ -1753,7 +2007,7 @@ function pushDialog(target) {
     const note = el('div', 'note warn')
     note.textContent = S.boot.demo
       ? 'Demo mode: there is no Jira instance. This marks the pending changes as pushed and assigns placeholder keys so you can see the state transition — it sends nothing.'
-      : 'The Jira write path lands in M4. Nothing will be sent.'
+      : 'Sends your edits to Jira: summary, description, assignee, priority, labels, due date, and status.'
     m.append(note)
     const jrow = el('div', 'inline')
     const pv = el('button', 'tb', '{ } Preview Jira JSON')
@@ -1786,7 +2040,10 @@ function pushDialog(target) {
     y.onclick = async () => {
       close()
       const res = await guard(() => api('/api/push/apply', { method: 'POST', body: target.rowId ? { rowId: target.rowId } : { sheetId: target.sheetId } }), null)
-      if (res.ok) toast(`Simulated: ${res.created} created, ${res.updated} updated. Nothing was sent to Jira.`, 'warn', 6000)
+      if (res.live) {
+        const fail = res.errors?.[0]?.error
+        toast(res.pushed ? `Pushed ${res.pushed} to Jira${res.failed ? `, ${res.failed} failed` : ''}.${fail ? ' ' + fail : ''}` : (res.note ?? 'Nothing pending to send.'), res.failed ? 'warn' : 'ok', 7000)
+      } else if (res.ok) toast(`Simulated: ${res.created} created, ${res.updated} updated. Nothing was sent to Jira.`, 'warn', 6000)
       else toast(res.note ?? 'Nothing was sent.', 'warn', 6000)
       await refresh()
     }
@@ -1878,16 +2135,19 @@ async function refresh() {
 /** Epic multi-select: check and uncheck any set; empty selection = all. */
 function epicFilterButton() {
   const total = S.boot.sheets.length
+  const asComponents = total > 0 && S.boot.sheets.every((s) => s.component_id)
+  const one = asComponents ? 'Component' : 'Epic'
+  const many = asComponents ? 'Components' : 'Epics'
   const none = S.epicSel.has(-1)
   const n = [...S.epicSel].filter((x) => x > 0).length
-  const label = none ? 'Epics: none ▾' : n === 0 ? 'Epics: all ▾' : n === 1
-    ? `Epic: ${S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name.slice(0, 16) ?? '1'} ▾`
-    : `Epics: ${n}/${total} ▾`
+  const label = none ? `${many}: none ▾` : n === 0 ? `${many}: all ▾` : n === 1
+    ? `${one}: ${S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name.slice(0, 16) ?? '1'} ▾`
+    : `${many}: ${n}/${total} ▾`
   return {
     label, pressed: n > 0,
     onClick: (e) => popover(e.currentTarget, (p, close) => {
       p.style.minWidth = '260px'
-      p.append(el('div', 'hd', 'Show epics'))
+      p.append(el('div', 'hd', asComponents ? 'Show components' : 'Show epics'))
       for (const sh of S.boot.sheets) {
         const checked = !S.epicSel.has(-1) && (S.epicSel.size === 0 || S.epicSel.has(sh.id))
         const b = el('button')
@@ -1963,7 +2223,17 @@ function featFilterNode(feats, dest = 'gantt') {
   })
   return b
 }
-const epicSelLabel = () => S.epicSel.size === 0 ? 'all epics'
+function boardEpicName() {
+  if (!S.boardEpicId) return null
+  for (const list of Object.values(S.sheetRows ?? {})) {
+    const r = list.find((x) => x.id === S.boardEpicId)
+    if (r) return r.summary
+  }
+  return null
+}
+const epicSelLabel = () => S.boardEpicId
+  ? (boardEpicName() ?? '1 epic')
+  : S.epicSel.size === 0 ? 'all epics'
   : S.epicSel.size === 1 ? (S.boot.sheets.find((x) => S.epicSel.has(x.id))?.name ?? '1 epic')
   : `${S.epicSel.size} epics`
 
@@ -2044,6 +2314,7 @@ function cardFor(r) {
     bc.title = `FEAT ${r.feat.key ?? ''} ${r.feat.name}`
     c.append(bc)
   }
+  if (KIND_LABEL[r.level] && r.level !== 'epic') t.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   if (r.spawnTemplate) t.append(el('span', null, '⤷ '))
   t.append(el('span', null, `${r.issueKey ?? '—'} ${r.summary}`))
   c.append(t)
@@ -2053,7 +2324,7 @@ function cardFor(r) {
     w.title = `End date was ${r.end} and the work is not finished`
     row.append(w)
   } else if (r.dueSoon) row.append(el('span', 'soon', r.dueInDays === 0 ? 'due today' : `due ${r.dueInDays}d`))
-  const sc = stageChip(r.stage, r.blocked, false); sc.style.cursor = 'pointer'
+  const sc = stageChip(r.stage, r.blocked, false, r.statusName); sc.style.cursor = 'pointer'
   sc.onclick = (e) => { e.stopPropagation(); stageMenu(e.currentTarget, r) }
   row.append(sc)
   const pv = r.values?.priority?.value
@@ -2137,7 +2408,8 @@ async function viewKanban(opts = {}) {
   if (pinnedBoard) qs.set('pinned', '1')
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (epicSelParam()) qs.set('sheetIds', epicSelParam())
+  if (S.boardEpicId) qs.set('epicId', String(S.boardEpicId))
+  else if (epicSelParam()) qs.set('sheetIds', epicSelParam())
   if (featSelParam()) qs.set('featIds', featSelParam())
   if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
   const d = await api('/api/board?' + qs)
@@ -2366,19 +2638,23 @@ async function viewGantt() {
   // rollup, where cross-epic lines are the point. No separate scope toggle:
   // the Epics dropdown IS the scope.
   const realEpics = [...S.epicSel].filter((x) => x > 0)
-  const singleEpic = !S.epicSel.has(-1) && realEpics.length === 1 ? realEpics[0] : null
-  S.ganttColor = singleEpic ? 'feat' : 'epic'   // colour follows scope automatically
-  const qs = new URLSearchParams(singleEpic
-    ? { scope: 'sheet', sheetId: String(singleEpic), pull: 'all' }
-    : { scope: 'global', pull: 'feat' })
-  if (!singleEpic && S.epicSel.size) qs.set('sheetIds', [...S.epicSel].join(','))
+  const singleEpic = !S.boardEpicId && !S.epicSel.has(-1) && realEpics.length === 1 ? realEpics[0] : null
+  S.ganttColor = (S.boardEpicId || singleEpic) ? 'feat' : 'epic'
+  const qs = new URLSearchParams(S.boardEpicId
+    ? { scope: 'sheet', sheetId: String(S.sheetId), pull: 'all', epicId: String(S.boardEpicId) }
+    : singleEpic
+      ? { scope: 'sheet', sheetId: String(singleEpic), pull: 'all' }
+      : { scope: 'global', pull: 'feat' })
+  if (!S.boardEpicId && !singleEpic && S.epicSel.size) qs.set('sheetIds', [...S.epicSel].join(','))
   if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
   const d = await api('/api/gantt?' + qs)
   topbar(['▭ Gantt',
-    { el: el('span', 'ekey', singleEpic
+    { el: el('span', 'ekey', S.boardEpicId
+      ? `${boardEpicName() ?? ''} · task detail`
+      : singleEpic
       ? `${S.boot.sheets.find((x) => x.id === singleEpic)?.name ?? ''} · task detail`
       : `${epicSelLabel()} · FEAT rollup — check a single epic for task detail`) },
     'spacer',
@@ -3259,22 +3535,49 @@ function labelDeleteModal(l) {
 }
 
 $('#addsheet').onclick = () => modal((m, close) => {
-  m.append(el('h3', null, 'New epic'))
-  m.append(el('div', 'step', 'Creates a sheet and its epic row. Give an existing Jira key to link it, or leave blank to create locally.'))
-  const nm = el('input'); nm.placeholder = 'Epic name, e.g. Search relevance'
-  const key = el('input'); key.placeholder = 'PROJ-123 (optional)'
-  m.append(el('label', null, 'Name'), nm, el('label', null, 'Existing Jira epic key'), key)
+  m.append(el('h3', null, 'Add component'))
+  m.append(el('div', 'step', 'A sheet is a Jira component. Accept one from the project. Every epic you add belongs to that component.'))
+  const note = el('div', 'note', 'Loading components from Jira…')
+  const sel = el('select')
+  sel.style.cssText = 'width:100%;margin:8px 0'
+  m.append(note, sel)
   const a = el('div', 'acts')
   const c = el('button', 'tb', 'Cancel'); c.onclick = close
-  const y = el('button', 'tb primary', 'Create')
+  const y = el('button', 'tb primary', 'Accept')
+  y.disabled = true
   y.onclick = async () => {
-    if (!nm.value.trim()) return toast('Give it a name.', 'err')
+    const opt = sel.selectedOptions[0]
+    if (!opt?.value) return toast('Pick a component.', 'err')
     close()
-    const r = await guard(() => api('/api/sheets', { method: 'POST', body: { name: nm.value.trim(), epicKey: key.value.trim() || undefined } }), 'Epic created')
+    const r = await guard(() => api('/api/sheets', {
+      method: 'POST',
+      body: { component: { id: opt.value, name: opt.dataset.name } },
+    }), 'Component added')
     S.sheetId = r.sheetId
+    S.view = 'sheet'
     await reload()
   }
   a.append(c, y); m.append(a)
+  api('/api/jira/components').then((d) => {
+    const fresh = (d.components ?? []).filter((x) => !x.added)
+    if (!fresh.length) {
+      note.textContent = (d.components ?? []).length
+        ? 'Every component from Jira is already a sheet.'
+        : `Jira returned no components for ${d.projectKey}.`
+      return
+    }
+    note.textContent = `${fresh.length} components in ${d.projectKey}. Accept one to make it a sheet.`
+    for (const comp of fresh) {
+      const o = el('option', null, comp.name)
+      o.value = comp.id
+      o.dataset.name = comp.name
+      sel.append(o)
+    }
+    y.disabled = false
+  }).catch((e) => {
+    note.className = 'note err'
+    note.textContent = e.message
+  })
 })
 
 document.addEventListener('keydown', (e) => {

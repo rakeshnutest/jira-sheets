@@ -7,6 +7,7 @@ import { hashPassword } from '../crypto/envelope.ts'
 import { status, saveToken, setServer } from '../jira/credential.ts'
 import { verifyCandidate, errDetail, errStatus } from '../jira/client.ts'
 import { discover } from '../jira/discover.ts'
+import { ensureWorkbook } from '../workbook.ts'
 
 function setting(key: string): string | null {
   return get<{ value: string | null }>('SELECT value FROM app_setting WHERE key = ?', key)?.value ?? null
@@ -91,6 +92,7 @@ export function registerSetup(app: FastifyInstance) {
         // inherited down from there (§5.7) unless a row overrides.
         if (req.body?.component) putSetting('default_component', req.body.component.trim())
         if (req.body?.subcomponent) putSetting('default_subcomponent', req.body.subcomponent.trim())
+        ensureWorkbook()
         return { ok: true, jiraName: me.name, jiraDisplayName: me.displayName, jiraVersion: info.version }
       } catch (e) {
         return reply.code(400).send({

@@ -12,7 +12,7 @@ const API_INDEX = {
   setup: ['GET /api/setup/state', 'POST /api/setup/verify', 'POST /api/setup/jira',
     'POST /api/setup/admin', 'POST /api/setup/discover', 'POST /api/setup/skip', 'POST /api/setup/git-token'],
   demo: ['POST /api/demo/reset', 'GET /api/demo/state'],
-  sheets: ['POST /api/sheets', 'PATCH /api/sheets/:id', 'DELETE /api/sheets/:id',
+  sheets: ['GET /api/jira/components', 'POST /api/sheets', 'PATCH /api/sheets/:id', 'DELETE /api/sheets/:id',
     'GET /api/sheets/:id/rows', 'POST /api/sheets/:id/comments/clear-status',
     'POST /api/comments/clear-status', 'DELETE /api/sheets/:id/comments'],
   rows: ['POST /api/rows', 'DELETE /api/rows/:id', 'POST /api/rows/:id/text', 'PATCH /api/cells',

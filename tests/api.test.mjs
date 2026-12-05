@@ -539,3 +539,26 @@ test('board summary powers the kanban dashboard and matches the columns exactly'
   const blank = (await api('/api/board?commit=blank')).json
   assert.equal(blank.summary.total, blank.columns.reduce((n, c) => n + c.rows.length, 0), 'summary recomputed under filters')
 })
+
+test('a sheet is a Jira component; epics created under it carry that component', async () => {
+  const listed = await api('/api/jira/components')
+  assert.equal(listed.status, 503, 'no Jira connection in the test server')
+  const mk = await api('/api/sheets', { method: 'POST', body: { component: { id: 'c-99', name: 'Networking' } } })
+  assert.equal(mk.status, 200)
+  assert.equal(mk.json.component, true)
+  const again = await api('/api/sheets', { method: 'POST', body: { component: { id: 'c-99', name: 'Networking' } } })
+  assert.equal(again.json.sheetId, mk.json.sheetId, 'accepting the same component reuses the sheet')
+  assert.equal(again.json.existing, true)
+  const epic = await api('/api/rows', { method: 'POST', body: { sheetId: mk.json.sheetId, level: 'epic', summary: 'Overlay fabric', issueKey: 'ENG-1' } })
+  assert.equal(epic.status, 200)
+  const rows = (await api(`/api/sheets/${mk.json.sheetId}/rows`)).json.rows
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].level, 'epic')
+  assert.equal(rows[0].issueKey, 'ENG-1')
+  assert.equal(rows[0].values?.component?.value, 'Networking', 'epic belongs to the component')
+  const boot = (await api('/api/app/bootstrap')).json
+  const sheet = boot.sheets.find(s => s.id === mk.json.sheetId)
+  assert.equal(sheet.component_id, 'c-99')
+  assert.equal(sheet.component_name, 'Networking')
+  assert.equal((await api(`/api/sheets/${mk.json.sheetId}`, { method: 'DELETE' })).status, 200)
+})

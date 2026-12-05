@@ -215,6 +215,28 @@ export const jira = {
     }),
   boards: (projectKey: string) =>
     request<{ values: Board[] }>('/board', { agile: true, query: { projectKeyOrId: projectKey } }),
+  components: (projectKey: string) =>
+    request<Array<{ id: string; name: string; description?: string }>>(`/project/${encodeURIComponent(projectKey)}/components`),
+  versions: (projectKey: string) =>
+    request<Array<{ name: string; released?: boolean; archived?: boolean }>>(`/project/${encodeURIComponent(projectKey)}/versions`),
+  createMetaTypes: (projectKey: string) =>
+    request<{ values?: Array<{ id: string; name: string }> }>(`/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes`),
+  createMetaFields: (projectKey: string, typeId: string) =>
+    request<{ values?: MetaField[] }>(`/issue/createmeta/${encodeURIComponent(projectKey)}/issuetypes/${encodeURIComponent(typeId)}`, {
+      query: { maxResults: 200 },
+    }),
+  search: (jql: string, maxResults = 20) =>
+    request<{ issues?: Array<{ key: string; fields?: { summary?: string; description?: string; status?: { name?: string } } }> }>('/search', {
+      query: { jql, fields: 'summary,description,status', maxResults },
+    }),
+}
+
+type MetaField = {
+  fieldId?: string
+  name?: string
+  required?: boolean
+  schema?: { type?: string; custom?: string }
+  allowedValues?: Array<{ name?: string; value?: string }>
 }
 
 /** Verify a candidate token WITHOUT persisting it — the validate half of §6.1. */

@@ -8,11 +8,15 @@ import { all, get, run, tx, now } from '../db/index.ts'
 import { recompute } from '../schedule.ts'
 import { candidates, validate, wouldCycle } from '../deps.ts'
 import { isDemo } from './demo.ts'
-import { applyOps, jiraReady, pullIssues } from '../jira/live.ts'
+import { jiraReady, pullIssues, pushFields } from '../jira/live.ts'
 import { status } from '../jira/credential.ts'
+import { jira, errDetail } from '../jira/client.ts'
+import { epicCreateForm, searchEpics } from '../jira/epicform.ts'
+import { pullEpicTree } from '../jira/epictree.ts'
 import { requiredFieldsFor } from '../jira/compile.ts'
 import { MAPPING } from '../../../config/jira.mapping.ts'
 import { log } from '../log.ts'
+import { ensureWorkbook } from '../workbook.ts'
 
 const LEVELS = ['epic', 'feat', 'task', 'subtask'] as const
 
@@ -84,6 +88,41 @@ function writeFields(rowId: number, sheetId: number, fields: Record<string, unkn
 
 function fieldId(workbookId: number, key: string) {
   return get<{ id: number }>('SELECT id FROM field_def WHERE workbook_id=? AND key=?', workbookId, key)?.id
+}
+
+/** Make sure a select column can display this value. Returns the option id. */
+const EPIC_COLUMNS: Array<[string, string, string]> = [
+  ['epic_name', 'Epic Name', 'text'],
+  ['fix_version', 'Fix Version/s', 'text'],
+  ['reporter', 'Reporter', 'user'],
+  ['primary_component', 'Primary Component', 'text'],
+]
+
+function ensureEpicColumns(workbookId: number) {
+  for (const [key, label, kind] of EPIC_COLUMNS) {
+    if (get('SELECT 1 FROM field_def WHERE workbook_id=? AND key=?', workbookId, key)) continue
+    const pos = (get<{ m: number | null }>('SELECT MAX(position) m FROM field_def WHERE workbook_id=?', workbookId)?.m ?? -1) + 1
+    run(
+      `INSERT INTO field_def (workbook_id,key,label,kind,levels,position,width,hidden,config)
+       VALUES (?,?,?,?,?,?,?,0,'{}')`,
+      workbookId, key, label, kind, '["epic"]', pos, 160,
+    )
+  }
+}
+
+function ensureSelectOption(workbookId: number, key: string, label: string): string | null {
+  const fd = get<{ id: number; config: string }>(
+    'SELECT id, config FROM field_def WHERE workbook_id=? AND key=?', workbookId, key,
+  )
+  if (!fd) return null
+  const optId = label.toLowerCase().replace(/\W+/g, '-').replace(/^-|-$/g, '') || 'component'
+  const cfg = JSON.parse(fd.config || '{}') as { options?: Array<{ id: string; label: string }> }
+  cfg.options = cfg.options ?? []
+  if (!cfg.options.some((o) => o.id === optId)) {
+    cfg.options.push({ id: optId, label })
+    run('UPDATE field_def SET config=? WHERE id=?', JSON.stringify(cfg), fd.id)
+  }
+  return optId
 }
 /** Serials are a dense rank over position, recomputed after any structural change (§5.7). */
 function renumber(sheetId: number) {
@@ -167,7 +206,7 @@ export function registerMutate(app: FastifyInstance) {
 
   /* ---------------- rows ---------------- */
 
-  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; duration?: number | null; durationUnit?: string; afterRowId?: number; fields?: Record<string, unknown> } }>(
+  app.post<{ Body: { sheetId: number; level: string; parentRowId?: number | null; summary?: string; description?: string; issueKey?: string; duration?: number | null; durationUnit?: string; afterRowId?: number; fields?: Record<string, unknown> } }>(
     '/api/rows',
     async (req, reply) => {
       const { sheetId, level } = req.body ?? {}
@@ -195,7 +234,22 @@ export function registerMutate(app: FastifyInstance) {
       }
       // Mandatory fields (company-specific, §17.7): refuse the save while any
       // required field for this level is empty and not inheritable.
-      const provided = req.body?.fields ?? {}
+      const provided = { ...(req.body?.fields ?? {}) }
+      if (level === 'epic') {
+        const wbId = workbookOf(sheetId)
+        ensureEpicColumns(wbId)
+        const compName = get<{ component_name: string | null }>(
+          'SELECT component_name FROM sheet WHERE id=?', sheetId,
+        )?.component_name
+        if (compName && (provided.component === undefined || provided.component === null || provided.component === '')) {
+          const optId = ensureSelectOption(wbId, 'component', compName)
+          if (optId) provided.component = { id: optId, value: compName }
+        }
+        const pri = provided.priority
+        if (pri && typeof pri === 'object' && pri !== null && 'value' in pri && typeof (pri as { value?: string }).value === 'string') {
+          ensureSelectOption(wbId, 'priority', (pri as { value: string }).value)
+        }
+      }
       const missing = missingRequired(level, sheetId, provided)
       if (missing.length) {
         return reply.code(400).send({
@@ -254,20 +308,22 @@ export function registerMutate(app: FastifyInstance) {
             : null
           anchor = pStart ?? new Date().toISOString().slice(0, 10)
         }
+        const issueKey = (req.body?.issueKey ?? '').trim() || null
         run(
-          `INSERT INTO row (sheet_id,level,parent_row_id,position,summary,description,stage,status_name,
+          `INSERT INTO row (sheet_id,level,parent_row_id,position,summary,description,issue_key,stage,status_name,
              status_category,duration,duration_unit,schedule_mode,constraint_kind,constraint_date,
              computed_start,bar_color,sync_state,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,'to_start','to start','new',?,?,'auto',?,?,?,?,'local',?,?)`,
+           VALUES (?,?,?,?,?,?,?,'to_start','to start','new',?,?,'auto',?,?,?,?,?,?,?)`,
           sheetId, level, parentRowId, position,
           (req.body?.summary ?? '').trim() || `New ${level}`,
           (req.body?.description ?? '').trim() || null,
+          issueKey,
           // EPIC and FEAT spans are derived from their children, so they carry
           // no duration of their own (§7.8 step 5).
           duration,
           durUnit,
           anchor ? 'snet' : 'asap', anchor, anchor,
-          barColor, now(), now(),
+          barColor, issueKey ? 'synced' : 'local', now(), now(),
         )
         id = get<{ id: number }>('SELECT id FROM row ORDER BY id DESC LIMIT 1')!.id
         writeFields(id, sheetId, provided)
@@ -285,9 +341,12 @@ export function registerMutate(app: FastifyInstance) {
     )
     if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
     if (r.level === 'epic') {
-      return reply.code(409).send({
-        error: { code: 'epic_row', message: 'Delete the sheet instead — an epic row is the sheet itself.' },
-      })
+      const comp = get<{ component_id: string | null }>('SELECT component_id FROM sheet WHERE id=?', r.sheet_id)
+      if (!comp?.component_id) {
+        return reply.code(409).send({
+          error: { code: 'epic_row', message: 'Delete the sheet instead — an epic row is the sheet itself.' },
+        })
+      }
     }
     const kids = get<{ n: number }>(
       'SELECT COUNT(*) n FROM row WHERE parent_row_id=? AND deleted_at IS NULL', id,
@@ -340,6 +399,7 @@ export function registerMutate(app: FastifyInstance) {
        ON CONFLICT(row_id,field_id) DO UPDATE SET value=excluded.value, dirty=1, rev=cell.rev+1, updated_at=excluded.updated_at`,
       rowId, fid, json, now(),
     )
+    run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), rowId)
     return { ok: true, cleared: json === null }
   })
 
@@ -366,6 +426,7 @@ export function registerMutate(app: FastifyInstance) {
         for (const name of req.body?.remove ?? []) {
           run('DELETE FROM row_label WHERE row_id=? AND name=?', id, name.trim())
         }
+        run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), id)
       })
       return {
         ok: true,
@@ -670,9 +731,113 @@ export function registerMutate(app: FastifyInstance) {
 
   /* ---------------- sheets ---------------- */
 
-  app.post<{ Body: { name: string; epicKey?: string; fields?: Record<string, unknown> } }>('/api/sheets', async (req, reply) => {
-    const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
-    if (!wb) return reply.code(409).send({ error: { code: 'no_workbook', message: 'No workbook yet' } })
+  app.post<{ Params: { id: string } }>('/api/rows/:id/pull-tree', async (req, reply) => {
+    if (isDemo() || !jiraReady()) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to pull an epic’s FEATs and tasks.' } })
+    }
+    try {
+      return await pullEpicTree(Number(req.params.id))
+    } catch (e) {
+      const code = (e as { statusCode?: number }).statusCode
+      if (code === 404 || code === 409) {
+        return reply.code(code).send({ error: { code: code === 404 ? 'not_found' : 'no_key', message: (e as Error).message } })
+      }
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.get<{ Querystring: { component?: string } }>('/api/jira/epic-form', async (req, reply) => {
+    if (!status().configured) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to load the epic fields.' } })
+    }
+    const project = get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key
+    if (!project) {
+      return reply.code(409).send({ error: { code: 'no_project', message: 'Set a Jira project key first.' } })
+    }
+    try {
+      return await epicCreateForm(project, req.query.component?.trim() || null, status().jiraName)
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.get<{ Querystring: { component?: string; q?: string } }>('/api/jira/epics', async (req, reply) => {
+    if (!status().configured) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to pull epics.' } })
+    }
+    const project = get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key
+    if (!project) {
+      return reply.code(409).send({ error: { code: 'no_project', message: 'Set a Jira project key first.' } })
+    }
+    try {
+      const epics = await searchEpics(project, req.query.component?.trim() || null, req.query.q ?? '')
+      return { epics }
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.get('/api/jira/components', async (_req, reply) => {
+    if (!status().configured) {
+      return reply.code(503).send({ error: { code: 'not_configured', message: 'Connect Jira to load the component list.' } })
+    }
+    const project = get<{ jira_project_key: string }>(
+      'SELECT jira_project_key FROM workbook ORDER BY position, id LIMIT 1',
+    )?.jira_project_key
+    if (!project) {
+      return reply.code(409).send({ error: { code: 'no_project', message: 'Set a Jira project key before loading components.' } })
+    }
+    try {
+      const list = await jira.components(project)
+      const have = new Set(all<{ component_id: string }>(
+        'SELECT component_id FROM sheet WHERE component_id IS NOT NULL',
+      ).map((s) => s.component_id))
+      return {
+        projectKey: project,
+        components: list.map((c) => ({
+          id: String(c.id),
+          name: c.name,
+          description: c.description ?? null,
+          added: have.has(String(c.id)),
+        })),
+      }
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'jira_error', message: errDetail(e) } })
+    }
+  })
+
+  app.post<{ Body: { name?: string; epicKey?: string; fields?: Record<string, unknown>; component?: { id?: string; name?: string } } }>('/api/sheets', async (req, reply) => {
+    const wb = { id: ensureWorkbook() }
+    const comp = req.body?.component
+    if (comp?.id && comp.name?.trim()) {
+      const cid = String(comp.id)
+      const cname = comp.name.trim()
+      const existing = get<{ id: number }>(
+        'SELECT id FROM sheet WHERE workbook_id=? AND component_id=?', wb.id, cid,
+      )
+      if (existing) return { ok: true, sheetId: existing.id, existing: true }
+      const code = cname.split(/\s+/).map((w) => w[0]).join('').toUpperCase().slice(0, 3) || 'CMP'
+      let unique = code
+      let n = 1
+      while (get('SELECT 1 FROM sheet WHERE workbook_id=? AND short_code=?', wb.id, unique)) unique = code + ++n
+      const pos = (get<{ m: number | null }>('SELECT MAX(position) m FROM sheet WHERE workbook_id=?', wb.id)?.m ?? -1) + 1
+      const cal = get<{ id: number }>('SELECT id FROM calendar ORDER BY is_default DESC, id LIMIT 1')
+      let sheetId = 0
+      tx(() => {
+        ensureSelectOption(wb.id, 'component', cname)
+        run(
+          `INSERT INTO sheet (workbook_id,name,short_code,epic_issue_key,position,calendar_id,view_state,component_id,component_name,created_at,updated_at)
+           VALUES (?,?,?,NULL,?,?,'{}',?,?,?,?)`,
+          wb.id, cname, unique, pos, cal?.id ?? null, cid, cname, now(), now(),
+        )
+        sheetId = get<{ id: number }>('SELECT id FROM sheet ORDER BY id DESC LIMIT 1')!.id
+      })
+      return { ok: true, sheetId, component: true }
+    }
     const name = (req.body?.name ?? '').trim()
     if (!name) return reply.code(400).send({ error: { code: 'missing_name', message: 'name is required' } })
     // Mandatory EPIC fields (§17.7). component/subcomponent are auto-stamped
@@ -784,12 +949,18 @@ export function registerMutate(app: FastifyInstance) {
     )
     if (!demo) {
       if (!jiraReady()) {
-        return { ok: false, pending: rows.length, note: 'The Jira write path lands in M4. Nothing was sent.' }
+        return { ok: false, pending: rows.length, note: 'Connect Jira before pushing.' }
       }
-      const { gatherPushOps } = await import('./data.ts')
-      const { ops } = gatherPushOps({ rowId: req.body?.rowId ?? null, sheetId: req.body?.sheetId ?? null })
-      const result = await applyOps(ops)
-      return { ...result, live: true, pending: 0 }
+      const pending = all<{ id: number }>(
+        `SELECT DISTINCT r.id FROM row r
+           LEFT JOIN cell c ON c.row_id = r.id AND c.dirty = 1
+          WHERE ${where.sql} AND r.deleted_at IS NULL AND r.issue_key IS NOT NULL
+            AND (c.row_id IS NOT NULL OR r.sync_state = 'local')`,
+        ...where.args,
+      ).map((r) => r.id)
+      if (!pending.length) return { ok: true, live: true, pushed: 0, failed: 0, note: 'Nothing pending to send.' }
+      const result = await pushFields(pending)
+      return { ok: result.failed === 0, live: true, ...result }
     }
     let created = 0, updated = 0
     tx(() => {

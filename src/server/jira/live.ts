@@ -215,3 +215,107 @@ export async function pullIssues(rowIds: number[], transport: Transport = jiraTr
   }
   return { pulled, skipped, errors }
 }
+
+const STATUS_FOR_STAGE: Record<string, string> = {
+  to_start: 'Open',
+  in_progress: 'In Progress',
+  done: 'Resolved',
+  testing_pending: 'Need Info',
+  testing_done: 'Resolved',
+  automation_done: 'Resolved',
+}
+
+function desiredStatus(statusName: string | null, stage: string | null): string | null {
+  const n = (statusName ?? '').trim()
+  if (n && !/^(to start|in progress|done|testing pending|testing done|automation done)$/i.test(n)) return n
+  return stage ? STATUS_FOR_STAGE[stage] ?? null : null
+}
+
+/** Send local edits on issues that already exist in Jira. Skips unresolved __TODO__ placeholders. */
+export async function pushFields(rowIds: number[], transport: Transport = jiraTransport()): Promise<{
+  pushed: number
+  failed: number
+  errors: Array<{ rowId: number; error: string }>
+}> {
+  let pushed = 0
+  const errors: Array<{ rowId: number; error: string }> = []
+  for (const rowId of rowIds) {
+    try {
+    const row = get<{
+      id: number; issue_key: string; summary: string; description: string | null
+      stage: string | null; status_name: string | null
+      computed_end: string | null; schedule_mode: string | null; constraint_date: string | null
+    }>(
+      `SELECT id, issue_key, summary, description, stage, status_name, computed_end, schedule_mode, constraint_date
+         FROM row WHERE id=? AND issue_key IS NOT NULL AND deleted_at IS NULL`,
+      rowId,
+    )
+    if (!row) continue
+    const owner = get<{ value: string | null }>(
+      `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='owner'`, rowId,
+    )
+    const pri = get<{ value: string | null }>(
+      `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='priority'`, rowId,
+    )
+    const labels = all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', rowId).map((l) => l.name)
+    const fields: Record<string, unknown> = {
+      summary: row.summary,
+      description: row.description ?? '',
+      labels,
+    }
+    if (owner?.value) {
+      const o = JSON.parse(owner.value) as { name?: string }
+      if (o.name) fields.assignee = { name: o.name }
+    }
+    if (pri?.value) {
+      const p = JSON.parse(pri.value) as { value?: string; name?: string }
+      const name = p.value || p.name
+      if (name) fields.priority = { name }
+    }
+    if (row.schedule_mode === 'manual' && row.computed_end) fields.duedate = row.computed_end
+    const put = await transport({ method: 'PUT', path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}`, body: { fields } })
+    if (put.status < 200 || put.status >= 300) {
+      errors.push({ rowId, error: `Jira PUT ${row.issue_key} → ${put.status}` })
+      run(`UPDATE row SET sync_state='error', sync_error=?, updated_at=? WHERE id=?`, `PUT ${put.status}`, now(), rowId)
+      continue
+    }
+    const want = desiredStatus(row.status_name, row.stage)
+    if (want) {
+      const cur = await transport({
+        method: 'GET',
+        path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}?fields=status`,
+      })
+      const remote = (cur.json as { fields?: { status?: { name?: string } } } | null)?.fields?.status?.name ?? ''
+      if (remote && remote !== want) {
+        const tr = await transport({
+          method: 'GET',
+          path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}/transitions`,
+        })
+        const list = (tr.json as { transitions?: Array<{ id: string; to?: { name?: string } }> } | null)?.transitions ?? []
+        const hit = list.find((t) => t.to?.name === want)
+        if (!hit) {
+          errors.push({ rowId, error: `${row.issue_key} has no transition to ${want} (it is ${remote})` })
+        } else {
+          const moved = await transport({
+            method: 'POST',
+            path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}/transitions`,
+            body: { transition: { id: hit.id } },
+          })
+          if (moved.status < 200 || moved.status >= 300) {
+            errors.push({ rowId, error: `Jira transition ${row.issue_key} → ${moved.status}` })
+          }
+        }
+      }
+    }
+    tx(() => {
+      run('UPDATE cell SET dirty=0, remote_value=value WHERE row_id=?', rowId)
+      run(`UPDATE row SET sync_state='synced', sync_error=NULL, remote_updated_at=?, updated_at=? WHERE id=?`, now(), now(), rowId)
+    })
+    pushed++
+    } catch (e) {
+      errors.push({ rowId, error: (e as Error).message })
+      run(`UPDATE row SET sync_state='error', sync_error=?, updated_at=? WHERE id=?`, (e as Error).message.slice(0, 300), now(), rowId)
+    }
+  }
+  return { pushed, failed: errors.length, errors }
+}

@@ -738,9 +738,22 @@ async function viewSheet() {
   const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
   const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
 
+  const epicPeople = []
+  if (epicFocus) {
+    const ob = el('button', 'tb', epicFocus.values?.owner?.displayName
+      ? `Owner: ${epicFocus.values.owner.displayName}` : 'Owner ▾')
+    ob.title = 'Main owner. Push assigns this person on the Jira issue.'
+    ob.onclick = (e) => pickUser(e.currentTarget, epicFocus, 'owner')
+    const cob = el('button', 'tb', epicFocus.values?.co_owner?.displayName
+      ? `Co-owner: ${epicFocus.values.co_owner.displayName}` : 'Co-owner ▾')
+    cob.title = 'Jira has one assignee. Push adds the co-owner as a comment on the issue.'
+    cob.onclick = (e) => pickUser(e.currentTarget, epicFocus, 'co_owner')
+    epicPeople.push({ el: ob }, { el: cob })
+  }
   topbar([
     epicFocus ? epicFocus.summary : sheet.name,
     { el: el('span', 'ekey', epicFocus ? (epicFocus.issueKey ?? 'not in Jira') : (isComponent ? 'Jira component' : (sheet.epic_issue_key ?? 'not in Jira'))) },
+    ...epicPeople,
     'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
     { label: '⊞ Kanban', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('kanban') } },

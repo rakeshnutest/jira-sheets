@@ -188,6 +188,7 @@ export function registerMutate(app: FastifyInstance) {
           'INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
           'dependency.add', 'row', String(succRowId), JSON.stringify({ predRowId, type, lag }), now(),
         )
+        run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), succRowId)
       })
       const res = reschedule(succ.sheet_id)
       return { ok: true, crossSheet: !!crossSheet, scheduled: res?.updated ?? 0, cycles: res?.cycles ?? [] }
@@ -200,6 +201,11 @@ export function registerMutate(app: FastifyInstance) {
     if (!d) return reply.code(404).send({ error: { code: 'not_found', message: 'No such dependency' } })
     const sheet = get<{ sheet_id: number }>('SELECT sheet_id FROM row WHERE id=?', d.succ_row_id)!
     run('DELETE FROM row_dependency WHERE id=?', id)
+    run(
+      'INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+      'dependency.remove', 'row', String(d.succ_row_id), JSON.stringify({ id }), now(),
+    )
+    run("UPDATE row SET sync_state='local', updated_at=? WHERE id=? AND issue_key IS NOT NULL", now(), d.succ_row_id)
     const res = reschedule(sheet.sheet_id)
     return { ok: true, scheduled: res?.updated ?? 0 }
   })
@@ -1020,7 +1026,18 @@ export function registerMutate(app: FastifyInstance) {
         `SELECT DISTINCT r.id FROM row r
            LEFT JOIN cell c ON c.row_id = r.id AND c.dirty = 1
           WHERE ${where.sql} AND r.deleted_at IS NULL AND r.issue_key IS NOT NULL
-            AND (c.row_id IS NOT NULL OR r.sync_state = 'local')`,
+            AND (
+              c.row_id IS NOT NULL
+              OR r.sync_state = 'local'
+              OR EXISTS (
+                SELECT 1 FROM cell cx
+                JOIN field_def fx ON fx.id = cx.field_id
+                WHERE cx.row_id = r.id AND fx.key = 'co_owner' AND cx.value IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM comment cm WHERE cm.row_id = r.id AND instr(cm.body, 'Co-owner:') > 0
+                  )
+              )
+            )`,
         ...where.args,
       ).map((r) => r.id)
       if (!pending.length) return { ok: true, live: true, pushed: 0, failed: 0, note: 'Nothing pending to send.' }

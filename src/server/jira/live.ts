@@ -290,6 +290,91 @@ function desiredStatus(statusName: string | null, stage: string | null): string 
   return stage ? STATUS_FOR_STAGE[stage] ?? null : null
 }
 
+function cellRaw(rowId: number, key: string): string | null {
+  return get<{ value: string | null }>(
+    'SELECT c.value AS value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key=?',
+    rowId, key,
+  )?.value ?? null
+}
+
+function personLine(raw: string | null): string | null {
+  if (!raw) return null
+  try {
+    const o = JSON.parse(raw) as { displayName?: string; name?: string }
+    return o.displayName || o.name || null
+  } catch { return raw }
+}
+
+function commentHas(rowId: number, needle: string): boolean {
+  return !!get(
+    'SELECT 1 AS hit FROM comment WHERE row_id=? AND instr(body, ?) > 0',
+    rowId, needle,
+  )
+}
+
+/** Post the line when it changed, or when it was never written to Jira. */
+function noteLine(rowId: number, dirty: Set<string>, key: string, label: string, current: string | null): string | null {
+  if (current) {
+    const line = `${label}: ${current}`
+    if (dirty.has(key) || !commentHas(rowId, line)) return line
+    return null
+  }
+  if (dirty.has(key) && !commentHas(rowId, `${label}: cleared`)) return `${label}: cleared`
+  return null
+}
+
+/** Jira stores one assignee. Everything else Chia tracks is posted as one comment. */
+function jiraAside(rowId: number, dirty: Set<string>): string | null {
+  const lines: string[] = []
+  const co = noteLine(rowId, dirty, 'co_owner', 'Co-owner', personLine(cellRaw(rowId, 'co_owner')))
+  if (co) lines.push(co)
+  const reviewer = noteLine(rowId, dirty, 'reviewer', 'Reviewer', personLine(cellRaw(rowId, 'reviewer')))
+  if (reviewer) lines.push(reviewer)
+  const rawLinks = cellRaw(rowId, 'links')
+  let links: Array<{ type?: string; url?: string; title?: string }> = []
+  if (rawLinks) { try { links = JSON.parse(rawLinks) } catch { links = [] } }
+  const linkText = links.map((l) => `${l.type ?? 'link'}: ${l.url ?? ''}${l.title ? ` — ${l.title}` : ''}`).join('\n')
+  if (linkText && (dirty.has('links') || !commentHas(rowId, linkText))) {
+    lines.push('Links:', linkText)
+  } else if (!linkText && dirty.has('links') && !commentHas(rowId, 'Links: cleared')) {
+    lines.push('Links: cleared')
+  }
+  const depTouch = get(
+    `SELECT 1 AS hit FROM audit_log
+      WHERE object_type='row' AND object_id=? AND action LIKE 'dependency.%'
+        AND at > COALESCE((SELECT remote_updated_at FROM row WHERE id=?), 0)`,
+    String(rowId), rowId,
+  )
+  if (depTouch) {
+    const preds = all<{ issue_key: string | null; serial: number | null; dep_type: string; lag: number }>(
+      `SELECT r.issue_key, r.serial, d.dep_type, d.lag
+         FROM row_dependency d JOIN row r ON r.id=d.pred_row_id
+        WHERE d.succ_row_id=? ORDER BY r.issue_key`,
+      rowId,
+    )
+    const text = preds.map((p) => {
+      const name = p.issue_key ?? `#${p.serial ?? '?'}`
+      const lag = p.lag ? ` +${p.lag}d` : ''
+      return `${name} (${p.dep_type}${lag})`
+    }).join(', ')
+    lines.push(text ? `Predecessors: ${text}` : 'Predecessors: cleared')
+  }
+  if (!lines.length) return null
+  return ['Chia — not a native Jira field:', ...lines].join('\n')
+}
+
+/** `<Reliability>: summary`. Empty KPI leaves the summary as written. */
+function summaryWithKpi(summary: string, raw: string | null): string {
+  const bare = summary.replace(/^(<[^>\n]+>:\s*)+/, '')
+  if (!raw) return bare
+  let names: string[] = []
+  try {
+    const list = JSON.parse(raw) as Array<{ value?: string; id?: string }>
+    names = list.map((x) => (x.value || x.id || '').trim()).filter(Boolean)
+  } catch { names = [] }
+  return names.length ? `<${names.join(', ')}>: ${bare}` : bare
+}
+
 /** Send local edits on issues that already exist in Jira. Skips unresolved __TODO__ placeholders. */
 export async function pushFields(rowIds: number[], transport: Transport = jiraTransport()): Promise<{
   pushed: number
@@ -319,15 +404,22 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
       `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='priority'`, rowId,
     )
     const labels = all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', rowId).map((l) => l.name)
+    const dirty = new Set(all<{ key: string }>(
+      'SELECT f.key AS key FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND c.dirty=1',
+      rowId,
+    ).map((r) => r.key))
     const fields: Record<string, unknown> = {
-      summary: row.summary,
+      summary: summaryWithKpi(row.summary, cellRaw(rowId, 'kpi_alignment')),
       description: row.description ?? '',
       labels,
     }
     if (owner?.value) {
       const o = JSON.parse(owner.value) as { name?: string }
       if (o.name) fields.assignee = { name: o.name }
+    } else if (dirty.has('owner')) {
+      fields.assignee = null
     }
+    const aside = jiraAside(rowId, dirty)
     if (pri?.value) {
       const p = JSON.parse(pri.value) as { value?: string; name?: string }
       const name = p.value || p.name
@@ -369,8 +461,29 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
         }
       }
     }
+    let asideOk = true
+    if (aside) {
+      const posted = await transport({
+        method: 'POST',
+        path: `/rest/api/2/issue/${encodeURIComponent(row.issue_key)}/comment`,
+        body: { body: aside },
+      })
+      if (posted.status < 200 || posted.status >= 300) {
+        asideOk = false
+        errors.push({ rowId, error: `Jira comment ${row.issue_key} → ${posted.status}` })
+      } else {
+        const id = (posted.json as { id?: string } | null)?.id ?? null
+        run(
+          `INSERT INTO comment (row_id, jira_comment_id, author_name, author_display, body, jira_created_at, post_state, created_at)
+           VALUES (?,?,?,?,?,?,'synced',?)`,
+          rowId, id, 'chia', 'Chia', aside, now(), now(),
+        )
+      }
+    }
     tx(() => {
-      run('UPDATE cell SET dirty=0, remote_value=value WHERE row_id=?', rowId)
+      if (asideOk) run('UPDATE cell SET dirty=0, remote_value=value WHERE row_id=?', rowId)
+      else run(`UPDATE cell SET dirty=0, remote_value=value WHERE row_id=? AND field_id NOT IN (
+        SELECT id FROM field_def WHERE key IN ('co_owner','links','reviewer'))`, rowId)
       if (fields.duedate === null) run(`UPDATE row SET constraint_kind='asap' WHERE id=?`, rowId)
       run(`UPDATE row SET sync_state='synced', sync_error=NULL, remote_updated_at=?, updated_at=? WHERE id=?`, now(), now(), rowId)
     })

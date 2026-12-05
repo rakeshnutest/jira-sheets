@@ -12,9 +12,9 @@ import { seal, open as unseal, loadOrCreateKek } from '../crypto/envelope.ts'
 import { env } from '../env.ts'
 import { log, registerSecret } from '../log.ts'
 import { isDemo } from './demo.ts'
+import { extractIssueKeys } from '../gitkeys.ts'
 
 const { kek } = loadOrCreateKek(env.kek, env.kekPath)
-const KEY_RE = /\b[A-Z][A-Z0-9]{1,9}-\d{1,6}\b/g
 
 /* ---- token ---------------------------------------------------------------- */
 
@@ -114,6 +114,10 @@ type GhCommit = {
   sha: string
   html_url: string
   commit: { message: string; author?: { name?: string; date?: string } }
+  kind?: 'commit' | 'pr'
+  merged?: boolean
+  /** Branch names, PR bodies — scanned for keys, not stored as the subject. */
+  extra?: string
 }
 
 /**
@@ -131,13 +135,16 @@ type GhCommit = {
  */
 function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: number; advanced: string[]; held: string[] } {
   const subject = c.commit.message.split('\n')[0]!.slice(0, 300)
-  const keys = [...new Set(subject.match(KEY_RE) ?? [])]
+  const keys = extractIssueKeys(c.commit.message, c.extra)
+  const merged = c.merged === true || /^merge[d ]/i.test(subject)
+  const kind = c.kind ?? 'commit'
   run(
-    `INSERT INTO git_commit (repo_id, sha, message, author, committed_at, url, issue_keys)
-     VALUES (?,?,?,?,?,?,?) ON CONFLICT(repo_id, sha) DO NOTHING`,
+    `INSERT INTO git_commit (repo_id, sha, message, author, committed_at, url, issue_keys, is_merge, kind)
+     VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(repo_id, sha) DO UPDATE SET
+       is_merge=excluded.is_merge, kind=excluded.kind, issue_keys=excluded.issue_keys`,
     repoId, c.sha, subject, c.commit.author?.name ?? null,
     c.commit.author?.date ? Date.parse(c.commit.author.date) : null,
-    c.html_url, JSON.stringify(keys),
+    c.html_url, JSON.stringify(keys), merged ? 1 : 0, kind,
   )
   let linked = 0
   const advanced: string[] = []
@@ -155,7 +162,7 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
       const cur = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', row.id, fid)
       const list = cur?.value ? (JSON.parse(cur.value) as Array<{ url: string }>) : []
       if (!list.some((l) => l.url === c.html_url)) {
-        list.push({ type: 'commit', url: c.html_url, title: subject } as never)
+        list.push({ type: kind === 'pr' ? 'pr' : 'commit', url: c.html_url, title: subject, merged } as never)
         run(
           `INSERT INTO cell (row_id, field_id, value, dirty, updated_at) VALUES (?,?,?,0,?)
            ON CONFLICT(row_id, field_id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
@@ -164,7 +171,8 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
         linked++
       }
     }
-    if (row.stage === 'to_start' || row.stage === 'in_progress') {
+    const advances = kind === 'pr' ? merged : true
+    if (advances && (row.stage === 'to_start' || row.stage === 'in_progress')) {
       if (row.blocked) {
         held.push(key)   // merged, but still flagged — a human decides
       } else {
@@ -184,7 +192,7 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
   return { matched: keys.length > 0, linked, advanced, held }
 }
 
-export async function parseRepo(repoId: number): Promise<{ fetched: number; matched: number; linked: number; advanced: string[]; held: string[] }> {
+export async function parseRepo(repoId: number): Promise<{ fetched: number; matched: number; linked: number; prs: number; advanced: string[]; held: string[] }> {
   const repo = get<{ id: number; owner: string; name: string; last_sha: string | null }>(
     'SELECT id, owner, name, last_sha FROM git_repo WHERE id=?', repoId,
   )
@@ -197,17 +205,46 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
     }
   }
 
-  let fetched = 0, matched = 0, linked = 0
+  let fetched = 0, matched = 0, linked = 0, prs = 0
   const advanced: string[] = []
   const held: string[] = []
   try {
     const commits = await gh<GhCommit[]>(`/repos/${repo.owner}/${repo.name}/commits?per_page=100`, token)
+    type GhPr = {
+      number: number
+      title: string
+      body: string | null
+      html_url: string
+      merged_at: string | null
+      updated_at: string
+      user?: { login?: string }
+      head?: { ref?: string }
+    }
+    const pulls = await gh<GhPr[]>(`/repos/${repo.owner}/${repo.name}/pulls?state=all&per_page=50&sort=updated&direction=desc`, token)
     const newestSha = commits[0]?.sha ?? repo.last_sha
     tx(() => {
       for (const c of commits) {
         if (c.sha === repo.last_sha) break   // incremental: stop at the last seen commit
         fetched++
         const eff = applyCommit(repo.id, c)
+        if (eff.matched) matched++
+        linked += eff.linked
+        advanced.push(...eff.advanced)
+        held.push(...eff.held)
+      }
+      for (const pr of pulls) {
+        prs++
+        const eff = applyCommit(repo.id, {
+          sha: `pr-${pr.number}`,
+          html_url: pr.html_url,
+          kind: 'pr',
+          merged: pr.merged_at != null,
+          extra: `${pr.body ?? ''}\n${pr.head?.ref ?? ''}`,
+          commit: {
+            message: pr.title,
+            author: { name: pr.user?.login, date: pr.merged_at ?? pr.updated_at },
+          },
+        })
         if (eff.matched) matched++
         linked += eff.linked
         advanced.push(...eff.advanced)
@@ -223,7 +260,7 @@ export async function parseRepo(repoId: number): Promise<{ fetched: number; matc
         now(), newestSha, repo.id, repo.id, now(), repo.id,
       )
     })
-    return { fetched, matched, linked, advanced, held }
+    return { fetched, matched, linked, prs, advanced, held }
   } catch (e) {
     markAuthFailure(e)
     run('UPDATE git_repo SET last_status=?, last_error=?, last_parsed_at=? WHERE id=?',
@@ -350,6 +387,16 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
     return { ok: true }
   })
 
+  app.post<{ Body: { repoId?: number } }>('/api/git/sync', async (req, reply) => {
+    const id = Number(req.body?.repoId)
+    if (!id) return reply.code(400).send({ error: { code: 'missing', message: 'repoId is required' } })
+    try {
+      return { ok: true, ...(await parseRepo(id)) }
+    } catch (e) {
+      return reply.code(502).send({ error: { code: 'parse_failed', message: String((e as Error).message) } })
+    }
+  })
+
   app.post<{ Params: { id: string } }>('/api/git/repos/:id/parse', { preHandler: requireAdmin }, async (req, reply) => {
     try {
       const res = await parseRepo(Number(req.params.id))
@@ -388,10 +435,11 @@ export function registerGit(app: FastifyInstance, requireAdmin: (req: FastifyReq
   app.get<{ Querystring: { repoId?: string; matched?: string; merges?: string } }>('/api/git/commits', async (req) => ({
     commits: all(
       `SELECT c.sha, c.message, c.author, c.committed_at, c.url, c.issue_keys, r.owner, r.name,
-              CASE WHEN c.message LIKE 'Merge %' OR c.message LIKE 'Merged %' THEN 1 ELSE 0 END is_merge
+              CASE WHEN c.is_merge = 1 OR c.message LIKE 'Merge %' OR c.message LIKE 'Merged %' THEN 1 ELSE 0 END is_merge,
+              c.kind
          FROM git_commit c JOIN git_repo r ON r.id=c.repo_id
         WHERE (? = 0 OR c.repo_id = ?) AND (? = 0 OR c.issue_keys <> '[]')
-          AND (? = 0 OR c.message LIKE 'Merge %' OR c.message LIKE 'Merged %')
+          AND (? = 0 OR c.is_merge = 1 OR c.message LIKE 'Merge %' OR c.message LIKE 'Merged %')
         ORDER BY c.committed_at DESC LIMIT 100`,
       Number(req.query.repoId ?? 0), Number(req.query.repoId ?? 0),
       req.query.matched === '1' ? 1 : 0,

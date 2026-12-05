@@ -2683,7 +2683,8 @@ async function viewGit() {
         const res = await api(`/api/git/repos/${r.id}/parse`, { method: 'POST' })
         const adv = res.advanced?.length ? ` · ${res.advanced.join(', ')} → Done` : ''
         const held = res.held?.length ? ` · ${res.held.join(', ')} merged but blocked — left for you` : ''
-        toast(`${r.owner}/${r.name}: ${res.fetched} new commits · ${res.linked} linked${adv}${held}`, 'ok', 8000)
+        const prs = res.prs ? ` · ${res.prs} PRs` : ''
+        toast(`${r.owner}/${r.name}: ${res.fetched} new commits${prs} · ${res.linked} linked${adv}${held}`, 'ok', 8000)
       } catch (e) { toast(e.message, 'err', 7000) }
       viewGit()
     }
@@ -2752,8 +2753,8 @@ async function viewGit() {
   for (const c of commits.slice(0, 40)) {
     const tr = el('tr')
     const badge = el('td')
-    if (c.is_merge) { const b = el('span', 'chip upd', '⇄ merge'); b.title = 'A merge — this landed'; badge.append(b) }
-    else badge.append(el('span', 'chip blank', 'commit'))
+    if (c.is_merge) { const b = el('span', 'chip upd', c.kind === 'pr' ? 'merged' : '⇄ merge'); b.title = 'Merged — this landed and satisfies the close gate'; badge.append(b) }
+    else badge.append(el('span', 'chip blank', c.kind === 'pr' ? 'pr' : 'commit'))
     tr.append(badge)
     const m = el('td'); const ca = el('a', null, c.message.slice(0, 60)); ca.href = c.url; ca.target = '_blank'; ca.rel = 'noreferrer'
     m.append(el('span', 'key', c.sha.slice(0, 7) + ' '), ca); tr.append(m)

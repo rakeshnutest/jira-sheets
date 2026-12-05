@@ -87,9 +87,9 @@ const S = {
   showDeps: true, ganttKanbanOnly: false,
   filters: { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() },
   epicSel: new Set(), featSel: new Set(), epicRowSel: new Set(), epicRowAll: false, admPanel: 'jira', admin: false, sheetFilter: '',
-  storyCollapsed: localStorage.getItem('storyCollapsed') === '1',
-  dashCollapsed: localStorage.getItem('dashCollapsed') === '1',
-  epicDashCollapsed: localStorage.getItem('epicDashCollapsed') === '1',
+  storyCollapsed: localStorage.getItem('storyCollapsed') !== '0',
+  dashCollapsed: localStorage.getItem('dashCollapsed') !== '0',
+  epicDashCollapsed: localStorage.getItem('epicDashCollapsed') !== '0',
   railCollapsed: localStorage.getItem('js.rail') === '0' ? false : localStorage.getItem('js.rail') === '1',
 }
 
@@ -532,11 +532,17 @@ function componentTree(s, q) {
       epics = epics.filter((r) => `${r.summary} ${r.issueKey ?? ''}`.toLowerCase().includes(q))
     }
     for (const r of epics) {
-      const on = (S.focusEpicId === r.id && S.view === 'sheet')
-        || (S.boardEpicId === r.id && (S.view === 'kanban' || S.view === 'gantt'))
+      const on = S.focusEpicId === r.id && S.view === 'sheet'
       const block = el('div', 'epitem' + (on ? ' active' : ''))
-      const b = el('button', 't', r.summary)
-      b.title = r.issueKey ? `${r.summary} · ${r.issueKey}` : r.summary
+      const b = el('button', 't')
+      b.append(el('span', 'ename', r.summary))
+      const desc = (r.description || '').trim().replace(/\s+/g, ' ')
+      if (desc) {
+        const d = el('span', 'edesc', desc)
+        d.title = desc
+        b.append(d)
+      }
+      b.title = desc ? `${r.summary}\n${desc}` : r.summary
       b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; S.boardEpicId = r.id; go('sheet') }
       const acts = el('span', 'acts')
       for (const [label, view] of [['Kanban', 'kanban'], ['Gantt', 'gantt']]) {
@@ -554,11 +560,7 @@ function componentTree(s, q) {
       const del = el('button', 'x', '×')
       del.title = 'Delete epic'
       del.onclick = (e) => { e.stopPropagation(); deleteEpic(r) }
-      if (r.issueKey) {
-        const lk = keyLink(r.issueKey, 'key')
-        lk.style.flex = 'none'
-        block.append(b, lk, acts, del)
-      } else block.append(b, acts, del)
+      block.append(b, acts, del)
       wrap.append(block)
     }
   }
@@ -610,7 +612,7 @@ function renderRail() {
       continue
     }
     const wrap = el('div')
-    const scoped = S.view === 'sheet' || ((S.view === 'gantt' || S.view === 'kanban') && S.epicSel.size === 1 && S.epicSel.has(s.id))
+    const scoped = S.view === 'sheet'
     const b = el('button', 'sheetitem' + (s.id === S.sheetId && scoped ? ' active' : ''))
     if (s.component_id) { b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(s.id === S.sheetId && scoped)) }
     const nm = el('div', 'nm')
@@ -915,6 +917,17 @@ async function viewSheet() {
     'Priority', 'KPI', 'Owner', '🔗', 'Labels', ...custom.map((f) => f.label), '⇧', '']
   const thead = el('thead'); const htr = el('tr')
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
+  const epicFeats = rows.filter((r) => r.level === 'feat' && epicRow && (r.parentId === epicRow.id || epicUnder(r, epicRow.id, rows)))
+  const featsFolded = epicFeats.length > 0 && epicFeats.every((f) => S.collapsed.has(f.id))
+  const sumTh = htr.children[1]
+  sumTh.textContent = ''
+  const foldAll = el('button', 'tw', epicFeats.length ? (featsFolded ? '▸' : '▾') : '')
+  foldAll.title = featsFolded ? 'Expand all FEATs' : 'Collapse all FEATs'
+  foldAll.onclick = () => {
+    for (const f of epicFeats) featsFolded ? S.collapsed.delete(f.id) : S.collapsed.add(f.id)
+    go('sheet')
+  }
+  sumTh.append(foldAll, document.createTextNode(' Summary'))
   thead.append(htr); t.append(thead)
   const tb = el('tbody')
   const visible = (r) => !rowHidden(r.id, rows)

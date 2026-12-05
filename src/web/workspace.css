@@ -111,8 +111,10 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .epacts .x:hover{color:var(--fg)}
 .epitem{display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:3px 6px 3px 22px;
   border-left:3px solid transparent}
-.epitem .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  text-align:left;font-weight:600;font-size:12px;padding:4px 0}
+.epitem .t{flex:1;min-width:0;overflow:hidden;text-align:left;font-weight:600;font-size:12px;
+  padding:3px 0;display:flex;flex-direction:column;align-items:stretch;gap:1px}
+.epitem .ename,.epitem .edesc{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.epitem .edesc{font-weight:400;font-size:11px;color:var(--fg-mute)}
 .epitem .acts{display:flex;gap:2px;flex:none;align-items:center}
 .epitem .acts .tb.mini{height:20px;padding:0 5px;font-size:10px}
 .epitem .x{flex:none;height:20px;padding:0 4px;font-size:14px;color:var(--fg-mute)}

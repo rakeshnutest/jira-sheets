@@ -2530,11 +2530,14 @@ MCP host drives the planner through typed tools instead of raw HTTP:
 
 ### 17.10 Auto month labels (December 2026)
 
-Dates map to month labels automatically: a task ending `2026-12-01` carries
-`dec-2026` — or `pan-dec-2026` with the prefix (`pan`) set in the admin
-dashboard's Labels panel. Enabled + prefix live in `app_setting
-month_labels`; the sync runs at the end of every scheduling recompute, so
-the label FOLLOWS the end date whenever scheduling moves it. Rules:
+Dates map to month labels automatically: a task STARTING `2026-12-01`
+carries `dec-2026` — or `pan-dec-2026` with the prefix (`pan`) set in the
+admin dashboard's Labels panel. The basis is configurable: **start month is
+the default** (the planning question is "when does this begin"); switch to
+end-month for due-date bucketing. Enabled + prefix + basis live in
+`app_setting month_labels`; the sync runs at the end of every scheduling
+recompute, so the label FOLLOWS the date whenever scheduling moves it, and
+a basis flip re-stamps every managed label in place. Rules:
 tasks/subtasks only (FEAT/EPIC spans roll up); only labels exactly matching
 the configured lowercase format are managed — hand-added labels (JAN-2027
 style) are never touched; needed catalog entries are auto-created

@@ -129,8 +129,8 @@ it is absent, expired, or rejected does a one-shot entry field appear.
 The only place with a login. Manage: KPIs, the label catalog (single or bulk
 — paste `JAN-2027 FEB-2027 …` in one go — plus **Auto month labels**: switch
 it on with a prefix like `pan` and every task/subtask automatically carries
-`pan-dec-2026` for its end month, following the date when the schedule
-moves), people, custom fields (they ride
+`pan-dec-2026` for its START month (or end month, selectable), following the
+date when the schedule moves), people, custom fields (they ride
 along in exports automatically), working calendars (weekends off by default,
 add holidays or working weekends), the Jira connection (PAT update at expiry —
 write-only), GitHub token rotation, health and audit.

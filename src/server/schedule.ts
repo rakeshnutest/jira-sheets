@@ -385,13 +385,19 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'] as const
 
-export function monthLabelConfig(): { enabled: boolean; prefix: string } {
+export function monthLabelConfig(): { enabled: boolean; prefix: string; basis: 'start' | 'end' } {
   try {
     const raw = get<{ value: string }>("SELECT value FROM app_setting WHERE key='month_labels'")?.value
-    if (!raw) return { enabled: false, prefix: '' }
-    const v = JSON.parse(raw) as { enabled?: boolean; prefix?: string }
-    return { enabled: !!v.enabled, prefix: typeof v.prefix === 'string' ? v.prefix : '' }
-  } catch { return { enabled: false, prefix: '' } }
+    if (!raw) return { enabled: false, prefix: '', basis: 'start' }
+    const v = JSON.parse(raw) as { enabled?: boolean; prefix?: string; basis?: string }
+    return {
+      enabled: !!v.enabled,
+      prefix: typeof v.prefix === 'string' ? v.prefix : '',
+      // The START month is the default: "when does this work begin" is the
+      // planning question the label answers.
+      basis: v.basis === 'end' ? 'end' : 'start',
+    }
+  } catch { return { enabled: false, prefix: '', basis: 'start' } }
 }
 
 export function monthLabelFor(dateIso: string, prefix: string): string {
@@ -400,9 +406,10 @@ export function monthLabelFor(dateIso: string, prefix: string): string {
 }
 
 /**
- * A task ending 2026-12-01 carries the label `dec-2026` (or `pan-dec-2026`
+ * A task STARTING 2026-12-01 carries the label `dec-2026` (or `pan-dec-2026`
  * with prefix "pan" from the admin dashboard) — added automatically, and it
- * FOLLOWS the end date when scheduling moves it. Only labels that exactly
+ * FOLLOWS the date when scheduling moves it. The basis is configurable
+ * (start by default, end if the admin prefers due-month bucketing). Only labels that exactly
  * match the configured format are managed; hand-added labels (JAN-2027 etc.)
  * are never touched. Tasks and subtasks only — FEAT/EPIC spans roll up.
  * Needed catalog entries are auto-created (category 'month-auto') so the
@@ -425,8 +432,8 @@ export function syncMonthLabels(workbookId: number): number {
   const cfg = monthLabelConfig()
   if (!cfg.enabled) return 0
   const managed = new RegExp(`^${cfg.prefix ? cfg.prefix + '-' : ''}(${MONTHS.join('|')})-\\d{4}$`)
-  const rows = all<{ id: number; computed_end: string | null }>(
-    `SELECT r.id, r.computed_end FROM row r JOIN sheet s ON s.id=r.sheet_id
+  const rows = all<{ id: number; computed_start: string | null; computed_end: string | null }>(
+    `SELECT r.id, r.computed_start, r.computed_end FROM row r JOIN sheet s ON s.id=r.sheet_id
       WHERE s.workbook_id=? AND r.deleted_at IS NULL AND r.level IN ('task','subtask')`,
     workbookId,
   )
@@ -439,7 +446,8 @@ export function syncMonthLabels(workbookId: number): number {
   let changed = 0
   const ensured = new Set<string>()
   for (const r of rows) {
-    const wanted = r.computed_end ? monthLabelFor(r.computed_end, cfg.prefix) : null
+    const basisDate = cfg.basis === 'end' ? r.computed_end : r.computed_start
+    const wanted = basisDate ? monthLabelFor(basisDate, cfg.prefix) : null
     const have = labelsByRow.get(r.id) ?? []
     for (const name of have) {
       if (managed.test(name) && name !== wanted) {

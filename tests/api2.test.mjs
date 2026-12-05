@@ -251,7 +251,7 @@ test('readyz: demo mode is a ready state, not a 503', async () => {
   assert.deepEqual(r.json, { ok: true, mode: 'demo' })
 })
 
-test('auto month labels: end date stamps pan-dec-2026, follows reschedules, prefix switch re-stamps', async () => {
+test('auto month labels: dates stamp pan-dec-2026 (start-month default, end selectable), follow reschedules, prefix switch re-stamps', async () => {
   const feat = rows.find(r => r.level === 'feat')
   const mk = await api('/api/rows', { method: 'POST', body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary: 'month label task' } })
   const id = mk.json.row?.id ?? mk.json.id ?? mk.json.rowId
@@ -290,6 +290,21 @@ test('auto month labels: end date stamps pan-dec-2026, follows reschedules, pref
   fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
   assert.ok(fresh.labels.includes('core-feb-2027'))
   assert.ok(!fresh.labels.some(l => l.startsWith('pan-')), 'old-prefix labels cleared')
+
+  // basis: START month is the default — a task spanning Dec→Jan stamps dec
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2026-12-28', end: '2027-01-05' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('core-dec-2026'), `start-month basis: ${fresh.labels}`)
+  assert.ok(!fresh.labels.includes('core-jan-2027'))
+
+  // flipping the basis to end re-stamps the same task to jan
+  const flip = await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'core', basis: 'end' } })
+  assert.equal(flip.status, 200)
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('core-jan-2027'), `end-month basis: ${fresh.labels}`)
+  assert.ok(!fresh.labels.includes('core-dec-2026'))
+  assert.equal((await api('/api/admin/month-labels', { admin: true })).json.basis, 'end')
+  assert.equal((await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'core', basis: 'middle' } })).status, 400, 'bad basis refused')
 
   // validation + off
   assert.equal((await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'has space' } })).status, 400)

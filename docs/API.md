@@ -403,7 +403,7 @@ route below requires the session cookie from login (else 401).
 | Route | What it does |
 |---|---|
 | `GET/PUT /api/admin/required-fields` | Runtime override of mandatory-at-creation fields (see above) |
-| `GET/PUT /api/admin/month-labels` | Auto month labels: `{ enabled, prefix }`. On, every task/subtask carries a label for its END month (end `2026-12-01` → `dec-2026`, or `pan-dec-2026` with prefix `pan`); the label follows the date on reschedule; prefix switch re-stamps; hand-added labels untouched. Prefix: lowercase/digits/hyphens, ≤20 chars |
+| `GET/PUT /api/admin/month-labels` | Auto month labels: `{ enabled, prefix, basis: "start"\|"end" }`. On, every task/subtask carries a label for its START month by default (start `2026-12-01` → `dec-2026`, or `pan-dec-2026` with prefix `pan`; basis `end` buckets by due month instead); the label follows the date on reschedule; prefix or basis switch re-stamps; hand-added labels untouched. Prefix: lowercase/digits/hyphens, ≤20 chars |
 | `GET /api/admin/jira-connection` | Connection state, token redacted to a fingerprint |
 | `PUT /api/admin/jira-connection` | Update URL/project/PAT (write-only) |
 | `POST /api/admin/jira-connection/test` | Verify without storing |

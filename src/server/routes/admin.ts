@@ -302,10 +302,10 @@ export function registerAdmin(app: FastifyInstance) {
 
   app.get('/api/admin/month-labels', { preHandler: requireAdmin }, async () => ({
     ...monthLabelConfig(),
-    note: 'When enabled, every task/subtask automatically carries a label for its END month — e.g. end 2026-12-01 → "dec-2026", or "pan-dec-2026" with prefix "pan". The label follows the date when scheduling moves it; hand-added labels are never touched.',
+    note: 'When enabled, every task/subtask automatically carries a label for its START month (basis "start", the default — e.g. start 2026-12-01 → "dec-2026", or "pan-dec-2026" with prefix "pan") or its END month (basis "end"). The label follows the date when scheduling moves it; hand-added labels are never touched.',
   }))
 
-  app.put<{ Body: { enabled?: boolean; prefix?: string } }>(
+  app.put<{ Body: { enabled?: boolean; prefix?: string; basis?: string } }>(
     '/api/admin/month-labels', { preHandler: requireAdmin },
     async (req, reply) => {
       const prefix = (req.body?.prefix ?? '').trim().toLowerCase()
@@ -314,10 +314,16 @@ export function registerAdmin(app: FastifyInstance) {
           error: { code: 'bad_prefix', message: 'Prefix: 1-20 chars, lowercase letters/digits/hyphens, no spaces (Jira label rules)' },
         })
       }
-      const cfg = { enabled: !!req.body?.enabled, prefix }
+      const basis = req.body?.basis ?? 'start'
+      if (!['start', 'end'].includes(basis)) {
+        return reply.code(400).send({ error: { code: 'bad_basis', message: 'basis must be "start" or "end"' } })
+      }
+      const cfg = { enabled: !!req.body?.enabled, prefix, basis }
       const prev = monthLabelConfig()
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
-      // A prefix switch must not strand labels stamped under the old prefix.
+      // A prefix OR basis switch must not strand stale stamps: syncMonthLabels
+      // re-stamps managed labels in place for a basis flip, but a prefix change
+      // leaves the old pattern unmatched — strip it first.
       if (wb && prev.enabled && prev.prefix !== prefix) clearMonthLabels(wb.id, prev.prefix)
       putSetting('month_labels', JSON.stringify(cfg))
       // Apply immediately — the new stamping shows up without waiting for a reschedule.

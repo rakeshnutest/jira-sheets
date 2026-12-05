@@ -250,3 +250,50 @@ test('readyz: demo mode is a ready state, not a 503', async () => {
   assert.equal(r.status, 200, 'a serving demo instance must not report itself down')
   assert.deepEqual(r.json, { ok: true, mode: 'demo' })
 })
+
+test('auto month labels: end date stamps pan-dec-2026, follows reschedules, prefix switch re-stamps', async () => {
+  const feat = rows.find(r => r.level === 'feat')
+  const mk = await api('/api/rows', { method: 'POST', body: { sheetId: sheets[0].id, parentRowId: feat.id, level: 'task', summary: 'month label task' } })
+  const id = mk.json.row?.id ?? mk.json.id ?? mk.json.rowId
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2026-12-01', end: '2026-12-01' } })
+
+  // off by default — no auto label
+  let fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(!fresh.labels.some(l => /dec-2026$/.test(l)), 'disabled = nothing stamped')
+
+  // enable with prefix pan → 01-12-26 ⇒ pan-dec-2026
+  const on = await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'pan' } })
+  assert.equal(on.status, 200)
+  assert.ok(on.json.changed >= 1, 'stamping applied immediately')
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('pan-dec-2026'), `labels: ${fresh.labels}`)
+  const catalog = (await api('/api/admin/labels', { admin: true })).json
+  assert.ok(catalog.some(l => l.name === 'pan-dec-2026' && l.category === 'month-auto'), 'auto label joined the catalog')
+
+  // the label FOLLOWS the date
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2027-01-04', end: '2027-01-04' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('pan-jan-2027'), 'new month stamped')
+  assert.ok(!fresh.labels.includes('pan-dec-2026'), 'old month removed')
+
+  // hand-added labels are never touched
+  await api('/api/admin/labels', { method: 'POST', admin: true, body: { name: 'JAN-2027' } })
+  await api(`/api/rows/${id}/labels`, { method: 'PATCH', body: { add: ['JAN-2027'] } })
+  await api(`/api/rows/${id}/schedule`, { method: 'PATCH', body: { start: '2027-02-01', end: '2027-02-01' } })
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('JAN-2027'), 'manual label survives the resync')
+  assert.ok(fresh.labels.includes('pan-feb-2027'))
+
+  // prefix switch re-stamps and strips the old prefix
+  const sw = await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'core' } })
+  assert.equal(sw.status, 200)
+  fresh = (await api(`/api/sheets/${sheets[0].id}/rows`)).json.rows.find(r => r.id === id)
+  assert.ok(fresh.labels.includes('core-feb-2027'))
+  assert.ok(!fresh.labels.some(l => l.startsWith('pan-')), 'old-prefix labels cleared')
+
+  // validation + off
+  assert.equal((await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: true, prefix: 'has space' } })).status, 400)
+  assert.equal((await api('/api/admin/month-labels', { admin: true })).json.prefix, 'core')
+  assert.equal((await api('/api/admin/month-labels', { method: 'PUT', admin: true, body: { enabled: false, prefix: 'core' } })).status, 200)
+  assert.equal((await api('/api/admin/month-labels')).status, 401, 'admin-gated')
+})

@@ -11,6 +11,7 @@ import { status, saveToken, setServer } from '../jira/credential.ts'
 import { verifyCandidate, jira, errDetail, errStatus } from '../jira/client.ts'
 import { log } from '../log.ts'
 import { putSetting } from './setup.ts'
+import { monthLabelConfig, syncMonthLabels, clearMonthLabels } from '../schedule.ts'
 import { unresolved } from '../../../config/jira.instance.ts'
 
 const COOKIE = 'js_admin'
@@ -294,6 +295,36 @@ export function registerAdmin(app: FastifyInstance) {
       run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
         'required_fields.set', 'setting', 'required_fields', JSON.stringify(o), now())
       return { ok: true, override: o }
+    },
+  )
+
+  /* ---------------- auto month labels (§17.10) ---------------- */
+
+  app.get('/api/admin/month-labels', { preHandler: requireAdmin }, async () => ({
+    ...monthLabelConfig(),
+    note: 'When enabled, every task/subtask automatically carries a label for its END month — e.g. end 2026-12-01 → "dec-2026", or "pan-dec-2026" with prefix "pan". The label follows the date when scheduling moves it; hand-added labels are never touched.',
+  }))
+
+  app.put<{ Body: { enabled?: boolean; prefix?: string } }>(
+    '/api/admin/month-labels', { preHandler: requireAdmin },
+    async (req, reply) => {
+      const prefix = (req.body?.prefix ?? '').trim().toLowerCase()
+      if (prefix && !/^[a-z0-9][a-z0-9-]{0,19}$/.test(prefix)) {
+        return reply.code(400).send({
+          error: { code: 'bad_prefix', message: 'Prefix: 1-20 chars, lowercase letters/digits/hyphens, no spaces (Jira label rules)' },
+        })
+      }
+      const cfg = { enabled: !!req.body?.enabled, prefix }
+      const prev = monthLabelConfig()
+      const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
+      // A prefix switch must not strand labels stamped under the old prefix.
+      if (wb && prev.enabled && prev.prefix !== prefix) clearMonthLabels(wb.id, prev.prefix)
+      putSetting('month_labels', JSON.stringify(cfg))
+      // Apply immediately — the new stamping shows up without waiting for a reschedule.
+      const changed = wb && cfg.enabled ? syncMonthLabels(wb.id) : 0
+      run('INSERT INTO audit_log (action,object_type,object_id,after,at) VALUES (?,?,?,?,?)',
+        'month_labels.set', 'setting', 'month_labels', JSON.stringify(cfg), now())
+      return { ok: true, ...cfg, changed }
     },
   )
 

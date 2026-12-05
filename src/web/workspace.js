@@ -2866,6 +2866,30 @@ async function admPanel(body) {
 
   if (S.admPanel === 'labels') {
     H('Labels', 'Every label picker reads from this catalog. Jira has no label registry, so deleting here does not remove the label from Jira issues.')
+    // ---- auto month labels (§17.10): end date → pan-dec-2026 ----
+    {
+      const cfg = await api('/api/admin/month-labels')
+      body.append(el('h3', null, 'Auto month labels'))
+      body.append(el('p', 'hint',
+        'When on, every task and subtask automatically carries a label for its END month — end 01-12-2026 → "dec-2026", or "pan-dec-2026" with prefix "pan". The label follows the date when the schedule moves; labels you add by hand are never touched.'))
+      const rowEl = el('div'); rowEl.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0 14px'
+      const chk = el('input'); chk.type = 'checkbox'; chk.checked = !!cfg.enabled; chk.id = 'mlchk'
+      const lbl = el('label', null, 'Enabled'); lbl.htmlFor = 'mlchk'
+      const inp = el('input'); inp.value = cfg.prefix ?? ''; inp.placeholder = 'prefix, e.g. pan'
+      inp.style.cssText = 'width:140px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:12px var(--mono)'
+      const preview = el('span', 'hint', '')
+      const upd = () => { preview.textContent = '→ ' + (inp.value.trim() ? inp.value.trim().toLowerCase() + '-' : '') + 'dec-2026' }
+      inp.oninput = upd; upd()
+      const save = el('button', 'tb', 'Save')
+      save.onclick = async () => {
+        const r = await guard(() => api('/api/admin/month-labels', {
+          method: 'PUT', body: { enabled: chk.checked, prefix: inp.value.trim() },
+        }), null)
+        if (r) { toast(r.enabled ? `Month labels on — ${r.changed} row${r.changed === 1 ? '' : 's'} stamped` : 'Month labels off'); go('admin') }
+      }
+      rowEl.append(chk, lbl, inp, preview, save)
+      body.append(rowEl)
+    }
     const labels = await api('/api/admin/labels')
     const tbl = el('table', 'list')
     tbl.innerHTML = '<thead><tr><th>Label</th><th>Kind</th><th></th></tr></thead><tbody></tbody>'

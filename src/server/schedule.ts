@@ -375,7 +375,94 @@ export function recompute(workbookId: number, opts: { anchor?: string } = {}): S
     run('UPDATE row SET total_slack=?, on_critical_path=? WHERE id=?', slackDays, crit, id)
   }
 
+  // Dates settled — keep the auto month labels in step with them (§17.10).
+  try { syncMonthLabels(workbookId) } catch { /* labels must never break scheduling */ }
+
   return { updated, cycles: [], errors, criticalPath: critical }
+}
+
+/* ---------------- auto month labels (§17.10) ---------------- */
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'] as const
+
+export function monthLabelConfig(): { enabled: boolean; prefix: string } {
+  try {
+    const raw = get<{ value: string }>("SELECT value FROM app_setting WHERE key='month_labels'")?.value
+    if (!raw) return { enabled: false, prefix: '' }
+    const v = JSON.parse(raw) as { enabled?: boolean; prefix?: string }
+    return { enabled: !!v.enabled, prefix: typeof v.prefix === 'string' ? v.prefix : '' }
+  } catch { return { enabled: false, prefix: '' } }
+}
+
+export function monthLabelFor(dateIso: string, prefix: string): string {
+  const [y, m] = dateIso.split('-')
+  return `${prefix ? prefix + '-' : ''}${MONTHS[Number(m) - 1]}-${y}`
+}
+
+/**
+ * A task ending 2026-12-01 carries the label `dec-2026` (or `pan-dec-2026`
+ * with prefix "pan" from the admin dashboard) — added automatically, and it
+ * FOLLOWS the end date when scheduling moves it. Only labels that exactly
+ * match the configured format are managed; hand-added labels (JAN-2027 etc.)
+ * are never touched. Tasks and subtasks only — FEAT/EPIC spans roll up.
+ * Needed catalog entries are auto-created (category 'month-auto') so the
+ * catalog-only rule and every label filter keep working.
+ */
+/** Strip every label managed under a given prefix — used when the prefix changes. */
+export function clearMonthLabels(workbookId: number, prefix: string): number {
+  const managed = new RegExp(`^${prefix ? prefix + '-' : ''}(${MONTHS.join('|')})-\\d{4}$`)
+  let removed = 0
+  for (const l of all<{ row_id: number; name: string }>(
+    `SELECT rl.row_id, rl.name FROM row_label rl JOIN row r ON r.id=rl.row_id
+       JOIN sheet s ON s.id=r.sheet_id WHERE s.workbook_id=?`, workbookId,
+  )) {
+    if (managed.test(l.name)) { run('DELETE FROM row_label WHERE row_id=? AND name=?', l.row_id, l.name); removed++ }
+  }
+  return removed
+}
+
+export function syncMonthLabels(workbookId: number): number {
+  const cfg = monthLabelConfig()
+  if (!cfg.enabled) return 0
+  const managed = new RegExp(`^${cfg.prefix ? cfg.prefix + '-' : ''}(${MONTHS.join('|')})-\\d{4}$`)
+  const rows = all<{ id: number; computed_end: string | null }>(
+    `SELECT r.id, r.computed_end FROM row r JOIN sheet s ON s.id=r.sheet_id
+      WHERE s.workbook_id=? AND r.deleted_at IS NULL AND r.level IN ('task','subtask')`,
+    workbookId,
+  )
+  const labelsByRow = new Map<number, string[]>()
+  for (const l of all<{ row_id: number; name: string }>(
+    `SELECT rl.row_id, rl.name FROM row_label rl JOIN row r ON r.id=rl.row_id
+       JOIN sheet s ON s.id=r.sheet_id WHERE s.workbook_id=?`, workbookId,
+  )) { (labelsByRow.get(l.row_id) ?? labelsByRow.set(l.row_id, []).get(l.row_id)!).push(l.name) }
+
+  let changed = 0
+  const ensured = new Set<string>()
+  for (const r of rows) {
+    const wanted = r.computed_end ? monthLabelFor(r.computed_end, cfg.prefix) : null
+    const have = labelsByRow.get(r.id) ?? []
+    for (const name of have) {
+      if (managed.test(name) && name !== wanted) {
+        run('DELETE FROM row_label WHERE row_id=? AND name=?', r.id, name)
+        changed++
+      }
+    }
+    if (wanted && !have.includes(wanted)) {
+      if (!ensured.has(wanted)) {
+        if (!get('SELECT 1 FROM label_catalog WHERE name=?', wanted)) {
+          const pos = (get<{ m: number | null }>('SELECT MAX(position) m FROM label_catalog')?.m ?? -1) + 1
+          run(
+            `INSERT INTO label_catalog (name, color, category, position, created_at, updated_at)
+             VALUES (?, '#8250df', 'month-auto', ?, ?, ?)`, wanted, pos, now(), now(),
+          )
+        }
+        ensured.add(wanted)
+      }
+      run('INSERT INTO row_label (row_id, name) VALUES (?, ?) ON CONFLICT DO NOTHING', r.id, wanted)
+      changed++
+    }
+  }
+  return changed
 }
 
 /**

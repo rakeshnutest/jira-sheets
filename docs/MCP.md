@@ -73,7 +73,7 @@ So `set_stage {key: "PROJ-460", stage: "done"}` works without ever listing
 rows first. An unknown key returns a readable `isError` result ("Nothing
 matches…"), never a protocol error.
 
-## Tool registry (39 tools)
+## Tool registry (42 tools)
 
 ### Discover
 | Tool | Does |
@@ -131,7 +131,9 @@ REST v2 calls — one Chia change may be several calls — with a skipped-fields
 report) · `get_jira_mapping` (the per-type Chia→Jira field contract) ·
 `get_required_fields` (mandatory-at-creation fields per level; `create_row`
 and `create_sheet` take a `fields` object and are refused without them) ·
-`get_git_status` (fingerprint/expiry only — never the token) · `get_git_commits`
+`get_git_status` (fingerprint/expiry only — never the token) · `get_git_commits` ·
+`push_to_jira` (live replay; refused in demo) · `pull_from_jira` ·
+`git_sync` (poll one watched repo for commits and merged PRs)
 
 ## What is deliberately NOT exposed
 

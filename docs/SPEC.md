@@ -2570,6 +2570,27 @@ creation (`POST /api/rows` takes `durationUnit` too). Engine:
 
 ---
 
+### 17.12 Live Jira apply and Git polling (December 2026)
+
+`POST /api/push` and `POST /api/push/apply` replay compiled groups when a
+verified service PAT is stored. Demo mode still returns 409 / the simulated
+payload and never calls Jira. The engine (`src/server/jira/apply.ts`) walks
+groups in appearance order and `seq` order inside a group, substitutes
+`{createdKey}`, skips a group whose Jira `updated` is newer than
+`row.remote_updated_at`, and fails an op that still contains a `__TODO_*__`
+placeholder by naming it. 429/5xx back off. A failed group does not clear
+that row's dirty flags; other groups continue. Outcomes land in `sync_log`
+and `outbox`.
+
+`POST /api/pull` merges summary, description, labels, status→stage, and
+comments (author + `jira_created_at`). Dirty local fields are kept.
+
+The git scheduler still wakes every minute. `parseRepo` now also reads pull
+requests. Keys are taken from commit messages, PR titles, PR bodies, and
+branch names. A merged PR is stored with `is_merge=1` and attached as a
+`pr` link, which the close gate already accepts. A 401 still marks the token
+dead.
+
 ## 18. Rebuild blueprint — reimplement Chia from this document
 
 Everything needed to rebuild the system from scratch, with §1–§16 as the
@@ -2754,8 +2775,8 @@ Restart = `pkill -f 'src/server/index.ts'` then poll /healthz (throttle!).
 
 ### 18.9 Verification recipe
 
-`npm test` (107 across six suites: unit.schedule, unit.security, mapping,
-api, api2, mcp) + `npm run test:ui` (REAL headless-Chrome render asserting
+`npm test` (118 across seven suites: unit.schedule, unit.security, mapping,
+api, api2, mcp, live) + `npm run test:ui` (REAL headless-Chrome render asserting
 brand/tabs/board/dashboard/no-error-bar). Each API suite boots a throwaway
 server on a derived port with a temp JIRASHEETS_DATA_DIR — never the live
 instance. Release habit: run the loop script (20–50 iterations) before

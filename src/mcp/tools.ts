@@ -391,6 +391,27 @@ export function buildTools(call: Call): Record<string, Tool> {
       inputSchema: obj({}),
       run: () => call('GET', '/api/git/status'),
     },
+    push_to_jira: {
+      description: 'Replay the compiled local diff against the connected Jira Data Center. Refused in demo mode. Unresolved __TODO__ placeholders fail that group with the placeholder named.',
+      inputSchema: obj({
+        rowId: num('Limit the push to one row'),
+        sheetId: num('Limit the push to one sheet'),
+      }),
+      run: (a) => call('POST', '/api/push', { rowId: a['rowId'], sheetId: a['sheetId'] }),
+    },
+    pull_from_jira: {
+      description: 'Pull mapped fields (summary, description, labels, status→stage, comments with author and created time) from Jira. Dirty local fields are kept.',
+      inputSchema: obj({
+        rowId: num('Limit the pull to one row'),
+        sheetId: num('Limit the pull to one sheet'),
+      }),
+      run: (a) => call('POST', '/api/pull', { rowId: a['rowId'], sheetId: a['sheetId'] }),
+    },
+    git_sync: {
+      description: 'Poll one watched GitHub repo now: commits and pull requests, match issue keys, attach links. A merged PR satisfies the close gate.',
+      inputSchema: obj({ repoId: num('Watched repo id from get_git_status') }, ['repoId']),
+      run: (a) => call('POST', '/api/git/sync', { repoId: a['repoId'] }),
+    },
     get_git_commits: {
       description: 'Recent commits from watched repos, linked to rows by issue key. merges=true for merge commits only.',
       inputSchema: obj({ merges: bool('Only merge commits') }),

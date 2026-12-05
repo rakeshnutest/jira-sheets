@@ -332,10 +332,22 @@ its mapping defaults; other levels keep theirs; `{ "override": null }` clears.
 Levels and field keys are validated.
 
 ### `POST /api/push`, `POST /api/push/apply`, `POST /api/pull`, `POST /api/pull/apply`
-Demo-mode simulation of applying/pulling; in a connected install these walk
-the same payloads against the real instance. `POST /api/git/simulate`
-(demo-only) fabricates a merged commit so the close-gate/git flow is
-walkable without GitHub.
+Demo mode is unchanged: `POST /api/push` returns **409 `demo_mode`** and
+`POST /api/push/apply` only simulates locally. When a Jira connection is
+configured and verified, both push routes replay `GET /api/push/payloads`
+group by group (`src/server/jira/apply.ts`). `{createdKey}` is filled from
+the create response. A newer Jira `updated` timestamp than `remote_updated_at`
+skips that group. An unresolved `__TODO_*__` fails the op and names the
+placeholder. Failures stop that group only and do not clear its dirty flags.
+429/5xx retry with exponential backoff.
+
+`POST /api/pull` and `POST /api/pull/apply` refresh summary, description,
+labels (union), status→stage, and comments (`author` + `jira_created_at`).
+Dirty local fields are kept and listed in `skipped`.
+
+`POST /api/git/simulate` (demo-only) fabricates a merged commit so the
+close-gate/git flow is walkable without GitHub. `POST /api/git/sync`
+`{ repoId }` polls commits and pull requests the same way the scheduler does.
 
 ---
 

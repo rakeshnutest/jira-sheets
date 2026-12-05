@@ -79,10 +79,10 @@ tokens are unrecoverable) and re-run the installer.
 | ✅ **Scheduling engine** | §7.8 — working calendar, FS/SS/FF/SF + lag, topological recompute, cycle refusal, parent rollup, slack and critical path, cross-sheet blast-radius preview |
 | ✅ **UI workflow** | Kanban landing page with a collapsible dashboard strip, sheet grid, commit board, pinned board, Gantt, admin dashboard — epic/FEAT/commit filters saved per browser |
 | ✅ **Jira write-path design** | per-type field mapping (`config/jira.mapping.ts`) + push compiler: one Chia change → grouped, ordered Jira DC REST v2 calls with a skipped-fields report; mandatory-at-creation fields per type (admin-overridable) |
-| ✅ **MCP** | `POST /mcp` (streamable-HTTP) + stdio twin, 39 tools, Jira-key addressing — see `docs/MCP.md` |
-| ✅ **Tests** | 107 across six suites (`npm test`) + headless-Chrome UI smoke (`npm run test:ui`) |
+| ✅ **MCP** | `POST /mcp` (streamable-HTTP) + stdio twin, 42 tools, Jira-key addressing — see `docs/MCP.md` |
+| ✅ **Tests** | 118 across seven suites (`npm test`) + headless-Chrome UI smoke (`npm run test:ui`) |
 | ✅ **Capacity** | measured ~1,100 req/s/process on the hot endpoints (`npm run load`) → ~21× headroom for 5000 users at 10% concurrency — SPEC §18.10 |
-| ⬜ next | live Jira replay: walking the compiled payload groups against a real instance (apply engine + conflict handling) |
+| ✅ **Jira + Git live** | apply engine replays payload groups when a verified connection exists (demo still refuses pushes). Pull is conflict-aware. The git scheduler polls commits and PRs; a merged PR is a close-gate link |
 
 Open `http://localhost:8080/`. The wizard walks through the Jira connection and
 the admin password — or press **Skip setup & explore the UI**.
@@ -154,6 +154,13 @@ npm run jira:doctor -- --write # resolves most of them automatically
 Name, Sprint and Flagged are detected for you. It prints candidates for what it
 cannot guess (issue types, link type names) and warns which default columns
 will fall back to local-only.
+
+To push and pull for real: set the service PAT and base URL (installer flags
+or the admin dashboard), set the project key, then `npm run jira:doctor -- --write`
+until `grep -rn '__TODO_' config/` is empty for the fields you map. Demo mode
+keeps refusing pushes until that connection is verified. GitHub: put a token
+in the Git tab and watch `owner/name`; the scheduler polls commits and pull
+requests, and a merged PR shows as **merged** and satisfies the close gate.
 
 Values set in the admin dashboard are stored in SQLite and **override** this
 file. The file is the reproducible bootstrap; the database is the source of

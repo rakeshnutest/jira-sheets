@@ -1182,7 +1182,7 @@ export function registerData(app: FastifyInstance) {
 
   /* ---------------- export (§9): the full picture, one row per item ------- */
 
-  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; commit?: string; pinned?: string; save?: string } }>(
+  app.get<{ Querystring: { sheetId?: string; format?: string; scope?: string; view?: string; labels?: string; owners?: string; sheetIds?: string; featIds?: string; commit?: string; pinned?: string; save?: string; epicId?: string; epicIds?: string } }>(
     '/api/export',
     async (req, reply) => {
       const fmt = (req.query.format ?? 'csv').toLowerCase()
@@ -1200,19 +1200,35 @@ export function registerData(app: FastifyInstance) {
       const fLabels = (req.query.labels ?? '').split(',').filter(Boolean)
       const fOwners = (req.query.owners ?? '').split(',').filter(Boolean)
       const fSheets = (req.query.sheetIds ?? '').split(',').map(Number).filter((n) => n > 0)
-      const fFeats = (req.query.featIds ?? '').split(',').map(Number).filter((n) => n > 0)
+      const featRaw = (req.query.featIds ?? '').split(',').map(Number)
+      const featNone = featRaw.includes(-1)
+      const fFeats = featRaw.filter((n) => Number.isInteger(n) && n > 0)
       const fCommit = parseCommitFilter(req.query.commit)
-      const tabKeeps = (r: ReturnType<typeof hydrate>): boolean => {
-        if (!view) return true
-        if (r.level === 'epic' || r.level === 'feat') return false     // boards show tasks
-        if (fSheets.length && !fSheets.includes(r.sheetId)) return false
-        if (fFeats.length && !(r.feat && fFeats.includes(r.feat.id))) return false
+      const epicKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      const matchesFieldFilters = (r: ReturnType<typeof hydrate>): boolean => {
         if (fLabels.length && !fLabels.some((l) => r.labels.includes(l))) return false
         if (fOwners.length) {
           const o = (r.values['owner'] as { name?: string } | null)?.name
           if (!o || !fOwners.includes(o)) return false
         }
         if (fCommit.length && !fCommit.includes(commitBucket(r.committed))) return false
+        return true
+      }
+      const underSelectedFeat = (r: ReturnType<typeof hydrate>): boolean => {
+        if (featNone) return r.level !== 'feat' && !r.feat
+        if (!fFeats.length) return true
+        if (r.level === 'feat') return fFeats.includes(r.id)
+        return !!(r.feat && fFeats.includes(r.feat.id))
+      }
+      const tabKeeps = (r: ReturnType<typeof hydrate>): boolean => {
+        if (!view) return true
+        if (r.level === 'epic' || r.level === 'feat') return false     // boards show tasks
+        if (epicKeep && !epicKeep.has(r.id)) return false
+        if (fSheets.length && !fSheets.includes(r.sheetId)) return false
+        if (featNone || fFeats.length) {
+          if (featNone || !(r.feat && fFeats.includes(r.feat.id))) return false
+        }
+        if (!matchesFieldFilters(r)) return false
         if (view === 'pinned') return r.pinned
         if (view === 'board') return fCommit.length ? true : r.committed === 1
         return true   // commit board: all three states, its column says which
@@ -1232,10 +1248,30 @@ export function registerData(app: FastifyInstance) {
       type Out = Record<string, string | number>
       const data: Out[] = []
       const exportWbId = get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', sheets[0]!.id)?.workbook_id ?? 0
+      const chosen: Array<{ sh: (typeof sheets)[number]; r: ReturnType<typeof hydrate> }> = []
       withHydrateCtx(exportWbId, () => {
       for (const sh of sheets) {
-        for (const r of sheetRows(sh.id)) {
-          if (!tabKeeps(r)) continue
+        let list = sheetRows(sh.id)
+        if (!view) {
+          if (epicKeep) list = list.filter((r) => epicKeep.has(r.id) && r.level !== 'epic')
+          list = list.filter(underSelectedFeat)
+          if (fLabels.length || fOwners.length || fCommit.length) {
+            const byId = new Map(list.map((r) => [r.id, r]))
+            const keep = new Set<number>()
+            for (const r of list) {
+              if (!matchesFieldFilters(r)) continue
+              keep.add(r.id)
+              let p = r.parentId
+              while (p && byId.has(p)) { keep.add(p); p = byId.get(p)!.parentId }
+            }
+            list = list.filter((r) => keep.has(r.id))
+          }
+        } else {
+          list = list.filter(tabKeeps)
+        }
+        for (const r of list) chosen.push({ sh, r })
+      }
+      for (const { sh, r } of chosen) {
           // every comment, author-stamped — the standup record travels with the file
           const comments = all<{ author_display: string | null; author_name: string | null; body: string; at: number | null }>(
             `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at
@@ -1321,7 +1357,6 @@ export function registerData(app: FastifyInstance) {
               data[data.length - 1]![col] = `${pick(r.values[k])} (inherited from ${inh.level})`
             }
           }
-        }
       }
       })
 

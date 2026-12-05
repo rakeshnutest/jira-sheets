@@ -280,7 +280,8 @@ td.dur{text-align:right;font:11px var(--mono)}
   -webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}
 .card:active{cursor:grabbing}
 .card .rowmenu{opacity:1;color:var(--fg);font-size:14px}
-.card .pin{opacity:1;font-size:14px}
+.card .pin{opacity:.55;font-size:14px;filter:grayscale(1)}
+.card .pin.on{opacity:1;filter:none}
 .card.pinned{border-color:var(--accent)}
 .card:hover{border-color:var(--accent)}
 .card.blk{border-left:3px solid var(--blocked-br)}

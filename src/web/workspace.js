@@ -917,17 +917,6 @@ async function viewSheet() {
     'Priority', 'KPI', 'Owner', '🔗', 'Labels', ...custom.map((f) => f.label), '⇧', '']
   const thead = el('thead'); const htr = el('tr')
   cols.forEach((c, i) => htr.append(el('th', i === 0 ? 'num' : null, c)))
-  const epicFeats = rows.filter((r) => r.level === 'feat' && epicRow && (r.parentId === epicRow.id || epicUnder(r, epicRow.id, rows)))
-  const featsFolded = epicFeats.length > 0 && epicFeats.every((f) => S.collapsed.has(f.id))
-  const sumTh = htr.children[1]
-  sumTh.textContent = ''
-  const foldAll = el('button', 'tw', epicFeats.length ? (featsFolded ? '▸' : '▾') : '')
-  foldAll.title = featsFolded ? 'Expand all FEATs' : 'Collapse all FEATs'
-  foldAll.onclick = () => {
-    for (const f of epicFeats) featsFolded ? S.collapsed.delete(f.id) : S.collapsed.add(f.id)
-    go('sheet')
-  }
-  sumTh.append(foldAll, document.createTextNode(' Summary'))
   thead.append(htr); t.append(thead)
   const tb = el('tbody')
   const visible = (r) => !rowHidden(r.id, rows)
@@ -1424,6 +1413,16 @@ function sheetFilterBar(shown, total, rows, epicId) {
   }
   const feats = rows.filter((r) => r.level === 'feat' && (!epicId || r.parentId === epicId || epicUnder(r, epicId, rows)))
   if (feats.length) bar.append(featFilterNode(feats, 'sheet'))
+  if (feats.length) {
+    const folded = feats.every((f) => S.collapsed.has(f.id))
+    const fold = el('button', 'tb', folded ? 'Expand FEATs' : 'Collapse FEATs')
+    fold.title = folded ? 'Show the tasks under every FEAT' : 'Hide the tasks under every FEAT'
+    fold.onclick = () => {
+      for (const f of feats) folded ? S.collapsed.delete(f.id) : S.collapsed.add(f.id)
+      go('sheet')
+    }
+    bar.append(fold)
+  }
   mk('owners', 'Owner', owners, (p) => p.name, (p) => p.displayName)
   mk('labels', 'Labels', labels.map((name) => ({ name })), (l) => l.name, (l) => l.name)
   const commit = S.filters.commit
@@ -2542,26 +2541,31 @@ function pushDialog(target) {
  * Export is strictly per-tab: the download is the tab you are looking at,
  * filters included — never silently the whole workbook.
  */
+function exportFilters(qs) {
+  if (S.filters.labels.size) qs.labels = [...S.filters.labels].join(',')
+  if (S.filters.owners.size) qs.owners = [...S.filters.owners].join(',')
+  if (S.featSel.size) qs.featIds = [...S.featSel].join(',')
+  if (S.filters.commit.size) qs.commit = [...S.filters.commit].join(',')
+  return qs
+}
 function exportTarget() {
   if (S.view === 'kanban' || S.view === 'pinned' || S.view === 'commit') {
-    const qs = { view: S.view === 'kanban' ? 'board' : S.view }
-    if (S.filters.labels.size) qs.labels = [...S.filters.labels].join(',')
-    if (S.filters.owners.size) qs.owners = [...S.filters.owners].join(',')
-    if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
-    if (S.featSel.size) qs.featIds = [...S.featSel].join(',')
-    if (S.filters.commit.size) qs.commit = [...S.filters.commit].join(',')
+    const qs = exportFilters({ view: S.view === 'kanban' ? 'board' : S.view })
+    const epics = epicChoice()
+    if (epics.length) qs.epicIds = epics.join(',')
+    else if (S.epicSel.size) qs.sheetIds = [...S.epicSel].join(',')
     return { qs, what: S.view === 'kanban' ? 'this Kanban (current filters)' : S.view === 'pinned' ? 'the pinned cards' : 'the Commit board' }
   }
-  if (S.view === 'gantt' && S.epicSel.size !== 1) {
-    return { qs: { scope: 'workbook' }, what: 'the Gantt (selected epics)' }
-  }
   if (S.view === 'gantt') {
-    const only = [...S.epicSel][0]
-    const sh = S.boot.sheets.find((x) => x.id === only)
-    return { qs: { sheetId: String(only) }, what: `this epic — ${sh?.name ?? ''}` }
+    const qs = exportFilters({ sheetId: String(S.sheetId) })
+    const epics = epicChoice()
+    if (epics.length) qs.epicIds = epics.join(',')
+    return { qs, what: 'this Gantt (current filters)' }
   }
   const sheet = S.boot.sheets.find((x) => x.id === S.sheetId)
-  return { qs: { sheetId: String(S.sheetId) }, what: `this epic — ${sheet?.name ?? ''}` }
+  const qs = exportFilters({ sheetId: String(S.sheetId) })
+  if (S.focusEpicId) qs.epicId = String(S.focusEpicId)
+  return { qs, what: `the tasks on ${sheet?.name ?? 'this epic'} (current filters)` }
 }
 
 /**
@@ -2573,16 +2577,6 @@ function exportTarget() {
 async function downloadExport(fmt, qs, what) {
   toast(`Preparing ${fmt.toUpperCase()} of ${what}…`, 'warn', 15000)
   try {
-    // First choice: the server writes straight into ~/Downloads and reports
-    // the exact path. Browser download managers are the least reliable link
-    // in this chain — a file on disk with a printed path cannot be argued
-    // with. Falls back to a browser blob download on remote deployments.
-    const saved = await fetch('/api/export?' + new URLSearchParams({ format: fmt, save: '1', ...qs }))
-      .then((r) => (r.ok ? r.json() : null)).catch(() => null)
-    if (saved?.ok && saved.path) {
-      toast(`Saved: ${saved.path} — ${(saved.bytes / 1024).toFixed(1)} KB`, 'ok', 9000)
-      return
-    }
     const res = await fetch('/api/export?' + new URLSearchParams({ format: fmt, ...qs }))
     if (!res.ok) {
       const j = await res.json().catch(() => null)

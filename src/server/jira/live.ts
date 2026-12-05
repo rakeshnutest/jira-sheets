@@ -14,6 +14,7 @@ import { applyJiraDates, jiraEtaField, jiraStartDay } from './epictree.ts'
 import { linkDelivery, renderComment } from './compile.ts'
 import { MAPPING } from '../../../config/jira.mapping.ts'
 import { recompute } from '../schedule.ts'
+import { log } from '../log.ts'
 import type { JiraOp } from './compile.ts'
 
 export function jiraReady(): boolean {
@@ -469,16 +470,20 @@ export async function pushFields(rowIds: number[], transport: Transport = jiraTr
       labels,
     }
     if (owner?.value) {
-      const o = JSON.parse(owner.value) as { name?: string }
-      if (o.name) fields.assignee = { name: o.name }
+      try {
+        const o = JSON.parse(owner.value) as { name?: string }
+        if (o.name) fields.assignee = { name: o.name }
+      } catch { /* a bad owner cell must not stop the rest of the push */ }
     } else if (dirty.has('owner')) {
       fields.assignee = null
     }
     const aside = jiraAside(rowId, dirty)
     if (pri?.value) {
-      const p = JSON.parse(pri.value) as { value?: string; name?: string }
-      const name = p.value || p.name
-      if (name) fields.priority = { name }
+      try {
+        const p = JSON.parse(pri.value) as { value?: string; name?: string }
+        const name = p.value || p.name
+        if (name) fields.priority = { name }
+      } catch { /* same for priority */ }
     }
     if (row.schedule_mode === 'manual' && row.computed_end) fields.duedate = row.computed_end
     else if (row.schedule_mode === 'auto' && row.constraint_kind === 'fixed' && !row.constraint_date) fields.duedate = null
@@ -706,6 +711,8 @@ async function runPush(rowId: number) {
       pushAgain.delete(rowId)
       await pushFields([rowId])
     } while (pushAgain.has(rowId))
+  } catch (e) {
+    log.warn('jira push failed', { rowId, err: e instanceof Error ? e.message : String(e) })
   } finally {
     pushBusy.delete(rowId)
     if (pushAgain.has(rowId)) {

@@ -116,7 +116,8 @@ function ensureSelectOption(workbookId: number, key: string, label: string): str
   )
   if (!fd) return null
   const optId = label.toLowerCase().replace(/\W+/g, '-').replace(/^-|-$/g, '') || 'component'
-  const cfg = JSON.parse(fd.config || '{}') as { options?: Array<{ id: string; label: string }> }
+  let cfg: { options?: Array<{ id: string; label: string }> }
+  try { cfg = JSON.parse(fd.config || '{}') } catch { cfg = {} }
   cfg.options = cfg.options ?? []
   if (!cfg.options.some((o) => o.id === optId)) {
     cfg.options.push({ id: optId, label })
@@ -458,9 +459,11 @@ export function registerMutate(app: FastifyInstance) {
       if (!/^https?:\/\/\S+$/.test(url)) {
         return reply.code(400).send({ error: { code: 'bad_url', message: 'Must be an http(s) URL' } })
       }
-      const fid = fieldId(workbookOf(r.sheet_id), 'links')!
+      const fid = fieldId(workbookOf(r.sheet_id), 'links')
+      if (!fid) return reply.code(500).send({ error: { code: 'no_field', message: 'The links column is missing' } })
       const cur = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', id, fid)
-      const list = cur?.value ? (JSON.parse(cur.value) as Array<Record<string, unknown>>) : []
+      let list: Array<Record<string, unknown>> = []
+      if (cur?.value) { try { const v = JSON.parse(cur.value); if (Array.isArray(v)) list = v } catch { list = [] } }
       if (list.some((l) => l['url'] === url)) {
         return reply.code(409).send({ error: { code: 'duplicate', message: 'That link is already attached' } })
       }
@@ -480,9 +483,11 @@ export function registerMutate(app: FastifyInstance) {
     const id = Number(req.params.id)
     const r = get<{ sheet_id: number }>('SELECT sheet_id FROM row WHERE id=?', id)
     if (!r) return reply.code(404).send({ error: { code: 'not_found', message: 'No such row' } })
-    const fid = fieldId(workbookOf(r.sheet_id), 'links')!
+    const fid = fieldId(workbookOf(r.sheet_id), 'links')
+    if (!fid) return reply.code(500).send({ error: { code: 'no_field', message: 'The links column is missing' } })
     const cur = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', id, fid)
-    const current = cur?.value ? (JSON.parse(cur.value) as Array<Record<string, unknown>>) : []
+    let current: Array<Record<string, unknown>> = []
+    if (cur?.value) { try { const v = JSON.parse(cur.value); if (Array.isArray(v)) current = v } catch { current = [] } }
     const removed = current.find((l) => l['url'] === req.body?.url)
     const list = current.filter((l) => l['url'] !== req.body?.url)
     if (removed) {
@@ -991,7 +996,8 @@ export function registerMutate(app: FastifyInstance) {
         )
         if (!fd) continue
         const optId = val.toLowerCase().replace(/\W+/g, '-')
-        const cfg = JSON.parse(fd.config || '{}') as { options?: Array<{ id: string; label: string }> }
+        let cfg: { options?: Array<{ id: string; label: string }> }
+        try { cfg = JSON.parse(fd.config || '{}') } catch { cfg = {} }
         cfg.options = cfg.options ?? []
         if (!cfg.options.some((o) => o.id === optId)) {
           cfg.options.push({ id: optId, label: val })

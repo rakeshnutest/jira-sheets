@@ -5,7 +5,7 @@
  * client agrees. End = Start + Duration, counted INCLUSIVELY over working days:
  * start Mon + 5d ends Fri, and a 1-day task starts and ends the same day.
  */
-import { all, get, run, now } from './db/index.ts'
+import { all, get, run, now, tx, inTransaction } from './db/index.ts'
 
 export type DepType = 'FS' | 'SS' | 'FF' | 'SF'
 
@@ -19,7 +19,9 @@ export function loadCalendar(calendarId?: number | null): Cal {
   const cal =
     (calendarId ? get<{ id: number; working_days: string }>('SELECT id,working_days FROM calendar WHERE id=?', calendarId) : null) ??
     get<{ id: number; working_days: string }>('SELECT id,working_days FROM calendar ORDER BY is_default DESC, id LIMIT 1')
-  const workingDays = new Set<number>(cal ? (JSON.parse(cal.working_days) as number[]) : [1, 2, 3, 4, 5])
+  let parsedDays: number[] = [1, 2, 3, 4, 5]
+  if (cal) { try { parsedDays = JSON.parse(cal.working_days) as number[] } catch { /* keep weekdays */ } }
+  const workingDays = new Set<number>(parsedDays)
   const exceptions = new Map<string, boolean>()
   if (cal) {
     for (const e of all<{ date: string; working: number }>(
@@ -172,6 +174,8 @@ export type ScheduleResult = {
  * cannot express "Billing v2 can't start until Unified Auth ships" (§5.7).
  */
 export function recompute(workbookId: number, opts: { anchor?: string } = {}): ScheduleResult {
+  // One user's date edit and another's must not interleave the write.
+  if (!inTransaction()) return tx(() => recompute(workbookId, opts))
   const rows = all<SchedRow>(
     `SELECT r.id, r.sheet_id, r.level, r.parent_row_id, r.schedule_mode, r.duration, r.duration_unit,
             r.constraint_kind, r.constraint_date, r.computed_start, r.computed_end, r.is_milestone

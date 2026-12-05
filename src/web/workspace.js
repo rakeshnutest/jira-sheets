@@ -452,7 +452,7 @@ async function boot() {
       const a = document.activeElement
       if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return
       if (S.view === 'admin') return
-      go(S.view)
+      go(S.view).catch(() => {})
     }, 15000)
   }
 }

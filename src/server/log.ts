@@ -68,3 +68,17 @@ export const log = {
   warn: (m: string, d?: unknown) => emit('warn', m, d),
   error: (m: string, d?: unknown) => emit('error', m, d),
 }
+
+let guardsOn = false
+
+/** One rejected background job must not exit the process and drop every user. */
+export function installCrashGuards() {
+  if (guardsOn) return
+  guardsOn = true
+  process.on('unhandledRejection', (e) => {
+    log.error('unhandled rejection', { err: e instanceof Error ? e.message : String(e) })
+  })
+  process.on('uncaughtException', (e) => {
+    log.error('uncaught exception', { err: e instanceof Error ? e.message : String(e) })
+  })
+}

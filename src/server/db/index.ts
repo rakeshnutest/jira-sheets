@@ -15,16 +15,38 @@ import { log } from '../log.ts'
 export type Row = Record<string, unknown>
 
 let db: DatabaseSync | null = null
+let txDepth = 0
+
+function isBusy(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e)
+  return /SQLITE_BUSY|database is locked|database is busy/i.test(msg)
+}
+
+/** Several processes and several users write one file. Wait, then try again. */
+function retryBusy<T>(fn: () => T): T {
+  let last: unknown
+  for (let i = 0; i < 6; i++) {
+    try { return fn() }
+    catch (e) {
+      if (!isBusy(e) || txDepth > 0) throw e
+      last = e
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (i + 1))
+    }
+  }
+  throw last
+}
 
 export function open(path = env.dbPath): DatabaseSync {
   if (db) return db
   mkdirSync(dirname(path), { recursive: true })
-  db = new DatabaseSync(path)
+  // timeout is what node:sqlite actually waits on. The pragma alone is not enough;
+  // the default is 0, so a second user saving while sync writes crashes the request.
+  db = new DatabaseSync(path, { timeout: 8000, enableForeignKeyConstraints: true })
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous  = NORMAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
+    PRAGMA busy_timeout = 8000;
   `)
   log.info('db open', { path })
   return db
@@ -48,15 +70,17 @@ function prep(sql: string) {
 }
 
 export const all = <T = Row>(sql: string, ...p: unknown[]): T[] =>
-  prep(sql).all(...(p as never[])) as T[]
+  retryBusy(() => prep(sql).all(...(p as never[])) as T[])
 
 export const get = <T = Row>(sql: string, ...p: unknown[]): T | undefined =>
-  prep(sql).get(...(p as never[])) as T | undefined
+  retryBusy(() => prep(sql).get(...(p as never[])) as T | undefined)
 
 export const run = (sql: string, ...p: unknown[]) =>
-  prep(sql).run(...(p as never[]))
+  retryBusy(() => prep(sql).run(...(p as never[])))
 
-export const exec = (sql: string) => handle().exec(sql)
+export const exec = (sql: string) => retryBusy(() => handle().exec(sql))
+
+export const inTransaction = () => txDepth > 0
 
 /**
  * The single-writer transaction boundary (§12.2). All mutations funnel through
@@ -64,16 +88,24 @@ export const exec = (sql: string) => handle().exec(sql)
  * inconsistent state — notably the §7.8 scheduling recompute.
  */
 export function tx<T>(fn: () => T): T {
-  const h = handle()
-  h.exec('BEGIN IMMEDIATE')
-  try {
-    const out = fn()
-    h.exec('COMMIT')
-    return out
-  } catch (e) {
-    try { h.exec('ROLLBACK') } catch { /* already rolled back */ }
-    throw e
-  }
+  // A save that also recomputes the schedule must not start a second transaction.
+  // SQLite rejects that and the request dies for the person who clicked.
+  if (txDepth > 0) return fn()
+  return retryBusy(() => {
+    const h = handle()
+    h.exec('BEGIN IMMEDIATE')
+    txDepth++
+    try {
+      const out = fn()
+      h.exec('COMMIT')
+      return out
+    } catch (e) {
+      try { h.exec('ROLLBACK') } catch { /* already rolled back */ }
+      throw e
+    } finally {
+      txDepth--
+    }
+  })
 }
 
 export function close() {

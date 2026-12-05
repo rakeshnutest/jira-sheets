@@ -255,7 +255,7 @@ export function registerAdmin(app: FastifyInstance) {
   app.get('/api/admin/required-fields', { preHandler: requireAdmin }, async () => {
     const raw = get<{ value: string }>("SELECT value FROM app_setting WHERE key='required_fields'")?.value
     return {
-      override: raw ? JSON.parse(raw) : null,
+      override: (() => { try { return raw ? JSON.parse(raw) : null } catch { return null } })(),
       note: 'PUT { override: { task: ["priority","owner"], … } } — a level listed here REPLACES the mapping defaults for that level; levels not listed keep config/jira.mapping.ts `required` flags. PUT { override: null } clears.',
     }
   })

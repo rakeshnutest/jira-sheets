@@ -1,4 +1,5 @@
 /** Read + mutate APIs for the sheet, commit board, Kanban and Gantt (SPEC §11). */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { FastifyInstance } from 'fastify'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -58,7 +59,14 @@ type HCtx = {
   sheetById: Map<number, { workbook_id: number; comments_cleared_at: number | null; short_code: string | null }>
   inheritKeys: string[]
 }
-let HC: HCtx | null = null
+const hydrateStore = new AsyncLocalStorage<HCtx>()
+function hc(): HCtx | undefined {
+  return hydrateStore.getStore()
+}
+function parseJson(raw: string | null | undefined): unknown {
+  if (!raw) return null
+  try { return JSON.parse(raw) } catch { return null }
+}
 
 function buildHydrateCtx(wbId: number): HCtx {
   const rowById = new Map<number, RowRec>()
@@ -117,14 +125,15 @@ function buildHydrateCtx(wbId: number): HCtx {
 
 /** Reentrant: nested wraps reuse the outer context (export loops over sheetRows). */
 function withHydrateCtx<T>(wbId: number, fn: () => T): T {
-  if (HC) return fn()
-  HC = buildHydrateCtx(wbId)
-  try { return fn() } finally { HC = null }
+  // Each request keeps its own copy. Two people opening the board at once
+  // must not share, or clear, the other's row map.
+  if (hc()) return fn()
+  return hydrateStore.run(buildHydrateCtx(wbId), fn)
 }
 
 /** The FEAT a row belongs to — shown as a breadcrumb on board cards. */
 function rowLookup(id: number): RowRec | undefined {
-  return HC ? HC.rowById.get(id) : get<RowRec>('SELECT * FROM row WHERE id=?', id)
+  return hc() ? hc()!.rowById.get(id) : get<RowRec>('SELECT * FROM row WHERE id=?', id)
 }
 function featOfRow(r: RowRec): { id: number; key: string | null; name: string; color: string | null } | null {
   let cur: RowRec | undefined = r
@@ -150,14 +159,14 @@ function inheritableKeys(workbookId: number): string[] {
 
 /** The nearest ancestor that has an explicit value for this field. */
 function inheritedValue(rowId: number, key: string): { value: unknown; fromId: number; fromSummary: string; fromLevel: string } | null {
-  if (HC) {
-    let cur = HC.rowById.get(rowId)
+  if (hc()) {
+    let cur = hc()!.rowById.get(rowId)
     let guard = 0
     while (cur?.parent_row_id && guard++ < 10) {
-      const p = HC.rowById.get(cur.parent_row_id)
+      const p = hc()!.rowById.get(cur.parent_row_id)
       if (!p) return null
-      const hit = (HC.cellsByRow.get(p.id) ?? []).find((c) => c.key === key && c.value != null)
-      if (hit?.value) return { value: JSON.parse(hit.value), fromId: p.id, fromSummary: p.summary, fromLevel: p.level }
+      const hit = (hc()!.cellsByRow.get(p.id) ?? []).find((c) => c.key === key && c.value != null)
+      if (hit?.value) return { value: parseJson(hit.value), fromId: p.id, fromSummary: p.summary, fromLevel: p.level }
       cur = p
     }
     return null
@@ -172,7 +181,7 @@ function inheritedValue(rowId: number, key: string): { value: unknown; fromId: n
     )
     if (hit?.value) {
       const p = get<{ summary: string; level: string }>('SELECT summary, level FROM row WHERE id=?', pid)
-      return { value: JSON.parse(hit.value), fromId: pid, fromSummary: p?.summary ?? '', fromLevel: p?.level ?? '' }
+      return { value: parseJson(hit.value), fromId: pid, fromSummary: p?.summary ?? '', fromLevel: p?.level ?? '' }
     }
     cur = get<{ parent_row_id: number | null }>('SELECT parent_row_id FROM row WHERE id=?', pid)
   }
@@ -180,8 +189,8 @@ function inheritedValue(rowId: number, key: string): { value: unknown; fromId: n
 }
 
 function hydrate(r: RowRec) {
-  const cells = HC
-    ? (HC.cellsByRow.get(r.id) ?? [])
+  const cells = hc()
+    ? (hc()!.cellsByRow.get(r.id) ?? [])
     : all<{ key: string; kind: string; value: string | null; dirty: number }>(
         `SELECT f.key, f.kind, c.value, c.dirty FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=?`,
         r.id,
@@ -189,12 +198,12 @@ function hydrate(r: RowRec) {
   const values: Record<string, unknown> = {}
   const dirtyFields: string[] = []
   for (const c of cells) {
-    values[c.key] = c.value ? JSON.parse(c.value) : null
+    values[c.key] = parseJson(c.value)
     if (c.dirty) dirtyFields.push(c.key)
   }
   // Fill blanks from the nearest ancestor, flagged so the UI can show it as
   // inherited rather than passing it off as the row's own value.
-  const inhKeys = HC ? HC.inheritKeys : inheritableKeys(
+  const inhKeys = hc() ? hc()!.inheritKeys : inheritableKeys(
     get<{ workbook_id: number }>('SELECT workbook_id FROM sheet WHERE id=?', r.sheet_id)?.workbook_id ?? 0,
   )
   const inheritedFrom: Record<string, { from: string; level: string }> = {}
@@ -206,19 +215,19 @@ function hydrate(r: RowRec) {
       inheritedFrom[key] = { from: inh.fromSummary, level: inh.fromLevel }
     }
   }
-  const rawDeps = HC
-    ? (HC.depsByRow.get(r.id) ?? [])
+  const rawDeps = hc()
+    ? (hc()!.depsByRow.get(r.id) ?? [])
     : all<{ id: number; pred_row_id: number; dep_type: string; lag: number; cross_sheet: number }>(
         'SELECT id, pred_row_id, dep_type, lag, cross_sheet FROM row_dependency WHERE succ_row_id=?', r.id,
       )
   const rawPreds = rawDeps.map((d) => {
-    const p = HC
-      ? HC.rowById.get(d.pred_row_id)
+    const p = hc()
+      ? hc()!.rowById.get(d.pred_row_id)
       : get<{ serial: number | null; issue_key: string | null; summary: string; sheet_id: number; computed_start: string | null; computed_end: string | null; constraint_kind: string; constraint_date: string | null }>(
           'SELECT serial, issue_key, summary, sheet_id, computed_start, computed_end, constraint_kind, constraint_date FROM row WHERE id=?', d.pred_row_id,
         )
-    const code = HC
-      ? HC.sheetById.get((p as RowRec | undefined)?.sheet_id ?? 0)?.short_code
+    const code = hc()
+      ? hc()!.sheetById.get((p as RowRec | undefined)?.sheet_id ?? 0)?.short_code
       : get<{ short_code: string | null }>('SELECT short_code FROM sheet WHERE id=?', p?.sheet_id ?? 0)?.short_code
     // Which date this predecessor alone would impose. The engine takes the MAX
     // across all of them, so the one matching that max is the binding
@@ -271,25 +280,25 @@ function hydrate(r: RowRec) {
     })(),
     syncState: r.sync_state, syncError: r.sync_error, dirty: dirtyFields.length, dirtyFields,
     feat: r.level === 'feat' ? null : featOfRow(r),
-    labels: HC
-      ? (HC.labelsByRow.get(r.id) ?? [])
+    labels: hc()
+      ? (hc()!.labelsByRow.get(r.id) ?? [])
       : all<{ name: string }>('SELECT name FROM row_label WHERE row_id=? ORDER BY name', r.id).map((x) => x.name),
-    comments: HC
-      ? (HC.commentAgg.get(r.id)?.n ?? 0)
+    comments: hc()
+      ? (hc()!.commentAgg.get(r.id)?.n ?? 0)
       : get<{ n: number }>('SELECT COUNT(*) n FROM comment WHERE row_id=?', r.id)?.n ?? 0,
     ...(() => {
-      const clearedAt = (HC
-        ? HC.sheetById.get(r.sheet_id)?.comments_cleared_at
+      const clearedAt = (hc()
+        ? hc()!.sheetById.get(r.sheet_id)?.comments_cleared_at
         : get<{ comments_cleared_at: number | null }>(
             'SELECT comments_cleared_at FROM sheet WHERE id=?', r.sheet_id,
           )?.comments_cleared_at) ?? null
-      const last = (HC
-        ? HC.commentAgg.get(r.id)?.t
+      const last = (hc()
+        ? hc()!.commentAgg.get(r.id)?.t
         : get<{ t: number | null }>(
             'SELECT MAX(COALESCE(jira_created_at, created_at)) t FROM comment WHERE row_id=?', r.id,
           )?.t) ?? null
-      const lastComment = HC
-        ? HC.lastCommentByRow.get(r.id) ?? null
+      const lastComment = hc()
+        ? hc()!.lastCommentByRow.get(r.id) ?? null
         : get<{ author_display: string | null; author_name: string | null; body: string; at: number | null; post_state: string }>(
             `SELECT author_display, author_name, body, COALESCE(jira_created_at, created_at) at, post_state
                FROM comment WHERE row_id=? ORDER BY COALESCE(jira_created_at, created_at) DESC LIMIT 1`,
@@ -311,8 +320,8 @@ function hydrate(r: RowRec) {
         commentedSinceClear: last != null && (clearedAt == null || last > clearedAt),
       }
     })(),
-    spawned: HC
-      ? (HC.spawnedByRow.get(r.id) ?? [])
+    spawned: hc()
+      ? (hc()!.spawnedByRow.get(r.id) ?? [])
       : all<{ created_issue_key: string | null; template_id: string }>(
           "SELECT created_issue_key, template_id FROM spawn_record WHERE source_row_id=? AND status='done'", r.id,
         ),
@@ -446,7 +455,7 @@ export function registerData(app: FastifyInstance) {
     return {
       demo: isDemo(),
       jiraBaseUrl: status().baseUrl,
-      workbook: { id: wb.id, name: wb.name, projectKey: wb.jira_project_key, pipeline: JSON.parse(wb.pipeline) },
+      workbook: { id: wb.id, name: wb.name, projectKey: wb.jira_project_key, pipeline: parseJson(wb.pipeline) ?? [] },
       sheets,
       stages: STAGES,
       // The UI builds its "+ Add …" menus from this, so the rules live in one place.
@@ -534,7 +543,7 @@ export function registerData(app: FastifyInstance) {
           const reviewer = get<{ value: string | null }>(
             `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='reviewer'`, id,
           )
-          const owner = reviewer?.value ? (JSON.parse(reviewer.value) as { displayName?: string }).displayName ?? null : null
+          const owner = reviewer?.value ? (parseJson(reviewer.value) as { displayName?: string } | null)?.displayName ?? null : null
           spawn = {
             templates: pending.map((t) => ({
               id: t,
@@ -554,7 +563,8 @@ export function registerData(app: FastifyInstance) {
     const links = get<{ value: string | null }>(
       `SELECT c.value FROM cell c JOIN field_def f ON f.id=c.field_id WHERE c.row_id=? AND f.key='links'`, rowId,
     )
-    const parsed = links?.value ? (JSON.parse(links.value) as Array<{ type: string }>) : []
+    const rawLinks = links?.value ? parseJson(links.value) : []
+    const parsed = Array.isArray(rawLinks) ? rawLinks as Array<{ type: string }> : []
     // Merged commits and PRs count as code evidence alongside Gerrit —
     // the git parser attaches them automatically on merge (§7.4).
     const hasCode = parsed.some((l) => ['gerrit', 'commit', 'pr'].includes(l.type))

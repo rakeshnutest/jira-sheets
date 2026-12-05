@@ -174,7 +174,8 @@ function applyCommit(repoId: number, c: GhCommit): { matched: boolean; linked: n
     )?.id
     if (fid) {
       const cur = get<{ value: string | null }>('SELECT value FROM cell WHERE row_id=? AND field_id=?', row.id, fid)
-      const list = cur?.value ? (JSON.parse(cur.value) as Array<{ url: string }>) : []
+      let list: Array<{ url: string }> = []
+      if (cur?.value) { try { const v = JSON.parse(cur.value); if (Array.isArray(v)) list = v } catch { list = [] } }
       if (!list.some((l) => l.url === c.html_url)) {
         list.push({ type: kind === 'pr' ? 'pr' : 'commit', url: c.html_url, title: subject, merged } as never)
         run(

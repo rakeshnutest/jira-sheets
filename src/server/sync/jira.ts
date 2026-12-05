@@ -6,7 +6,7 @@
  */
 import { migrate } from '../db/migrate.ts'
 import { all, get, run, close } from '../db/index.ts'
-import { log } from '../log.ts'
+import { installCrashGuards, log } from '../log.ts'
 import { isDemo } from '../routes/demo.ts'
 import { jiraReady, pendingPushIds, pullIssues, pushFields } from '../jira/live.ts'
 import { pullEpicTree } from '../jira/epictree.ts'
@@ -102,6 +102,7 @@ async function tick() {
   }
 }
 
+installCrashGuards()
 migrate()
 log.info('jira sync started', { pid: process.pid, intervalMs: INTERVAL })
 void tick()

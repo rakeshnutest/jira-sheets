@@ -3,7 +3,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import { randomBytes } from 'node:crypto'
 import { env, isProd } from './env.ts'
-import { log } from './log.ts'
+import { installCrashGuards, log } from './log.ts'
 import { open, close, get, run, now } from './db/index.ts'
 import { migrate } from './db/migrate.ts'
 import { status, saveToken, setServer, kekWasGenerated } from './jira/credential.ts'
@@ -71,6 +71,7 @@ export async function build() {
     const e = err as { message?: string; statusCode?: number }
     const message = e?.message ?? 'Unknown error'
     log.error('request failed', { method: req.method, url: req.url, err: message })
+    if (reply.sent) return
     const code = e?.statusCode && e.statusCode >= 400 ? e.statusCode : 500
     reply.code(code).send({
       error: {
@@ -95,6 +96,7 @@ export async function build() {
 }
 
 async function main() {
+  installCrashGuards()
   open()
   const m = migrate()
   if (m.applied.length) log.info('migrations applied', { versions: m.applied, schemaVersion: m.version })

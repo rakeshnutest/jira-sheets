@@ -6,7 +6,7 @@
  */
 import { migrate } from '../db/migrate.ts'
 import { close } from '../db/index.ts'
-import { log } from '../log.ts'
+import { installCrashGuards, log } from '../log.ts'
 import { parseDueRepos } from '../routes/git.ts'
 
 const INTERVAL = Number(process.env.GIT_SYNC_MS ?? 60_000)
@@ -25,6 +25,7 @@ async function tick() {
   }
 }
 
+installCrashGuards()
 migrate()
 log.info('git sync started', { pid: process.pid, intervalMs: INTERVAL })
 void tick()

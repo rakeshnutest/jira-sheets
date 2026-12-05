@@ -3050,7 +3050,7 @@ async function viewKanban(opts = {}) {
 
   if (!fresh(seq)) return
   $('#view').classList.add('boardhost')
-  const strip = pinnedBoard ? null : await businessStrip()
+  const strip = await businessStrip()
   if (!fresh(seq)) return
   const host = el('div', 'cols')
   for (const c of d.columns) {
@@ -3172,7 +3172,7 @@ async function businessStrip() {
   const cards = d?.items ?? []
   const packs = await Promise.all(cards.map(async (card) => {
     const lines = await api('/api/story?scope=' + encodeURIComponent('relitem:' + card.id)).catch(() => null)
-    return { card, items: lines?.items ?? [], max: lines?.max ?? 4 }
+    return { card, items: lines?.items ?? [], max: lines?.max ?? null }
   }))
   const wrap = el('div', 'dashwrap' + (S.storyCollapsed ? ' collapsed' : ''))
   const head = el('div', 'dash-head')
@@ -3250,7 +3250,7 @@ async function businessStrip() {
       line.append(txt, rm)
       tile.append(line)
     })
-    if (pack.items.length < pack.max) {
+    if (pack.max == null || pack.items.length < pack.max) {
       const add = el('button', 'ti-text blank', 'Add a line…')
       add.onclick = () => editLine(add, null)
       tile.append(add)

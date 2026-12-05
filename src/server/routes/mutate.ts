@@ -703,7 +703,8 @@ export function registerMutate(app: FastifyInstance) {
       .forEach((h, i) => run('UPDATE exec_story SET position=? WHERE id=?', i, h.id))
   }
 
-  const storyCap = (scope: string) => scope.startsWith('relboard:') ? 24 : MAX_STORY
+  const storyCap = (scope: string): number | null =>
+    scope.startsWith('relitem:') ? null : scope.startsWith('relboard:') ? 24 : MAX_STORY
 
   app.get<{ Querystring: { scope?: string } }>('/api/story', async (req) => {
     const scope = storyScope(req.query.scope)
@@ -720,7 +721,7 @@ export function registerMutate(app: FastifyInstance) {
     const scope = storyScope(req.body?.scope)
     const cap = storyCap(scope)
     const n = get<{ n: number }>('SELECT COUNT(*) n FROM exec_story WHERE scope=?', scope)?.n ?? 0
-    if (n >= cap) {
+    if (cap != null && n >= cap) {
       return reply.code(409).send({
         error: { code: 'full', message: `The story holds ${cap} lines. An executive summary that grows stops being one.` },
       })

@@ -1230,7 +1230,8 @@ export function registerData(app: FastifyInstance) {
         }
         if (!matchesFieldFilters(r)) return false
         if (view === 'pinned') return r.pinned
-        if (view === 'board') return fCommit.length ? true : r.committed === 1
+        // An epic board shows that epic's work. The global board stays committed-only.
+        if (view === 'board') return fCommit.length > 0 || epicKeep != null || r.committed === 1
         return true   // commit board: all three states, its column says which
       }
 

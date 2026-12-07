@@ -7,6 +7,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     method: opts.method ?? 'GET',
+    cache: 'no-store',
     headers: opts.body ? { 'content-type': 'application/json' } : undefined,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   })
@@ -44,13 +45,15 @@ const LINK_TYPES = [['commit', 'GitHub commit'], ['pr', 'GitHub PR'], ['gerrit',
 const DEP_TYPES = [['FS', 'Finish → Start'], ['SS', 'Start → Start'], ['FF', 'Finish → Finish'], ['SF', 'Start → Finish']]
 
 /**
- * Filters belong to one board of one epic. The sheet, Kanban, and Gantt of
- * epic A do not share a filter, and epic B starts clear. Each browser keeps
- * its own map, so a reload of this board restores only this board.
+ * Filters belong to one epic. The sheet, Kanban, and Gantt of that epic keep
+ * the same labels, owners, and features. Removing a filter clears the stored
+ * copy, so coming back does not apply it again. A different epic has its own
+ * filter. Commit, pinned, git, and admin stay separate.
  */
 const FILTER_KEY = 'chia.filters.v2'
 const filterBags = new Map()
 let activeScope = null
+let boundScope = null
 
 function freshBag() {
   return {
@@ -70,15 +73,20 @@ function bagFrom(raw) {
     epicRowAll: !!raw?.epicRowAll,
   }
 }
+function epicScopeId() {
+  return S.pinEpic || S.boardEpicId || S.focusEpicId || 0
+}
 function scopeKey() {
   if (S.view === 'commit' || S.view === 'pinned' || S.view === 'git' || S.view === 'admin') return S.view
-  const epic = S.view === 'sheet' ? (S.focusEpicId || 0) : (S.boardEpicId || S.focusEpicId || 0)
-  return `${S.view}:${epic}`
+  return `epic:${epicScopeId()}`
 }
 function writeFilters() {
   try {
     const boards = {}
     for (const [key, bag] of filterBags) {
+      // Old per-view copies are not a filter. Writing them back is how a
+      // removed label got applied again while the control stayed empty.
+      if (/^(kanban|gantt|sheet):/.test(key)) continue
       boards[key] = {
         labels: [...bag.labels], owners: [...bag.owners], kpis: [...bag.kpis], commit: [...bag.commit],
         feats: [...bag.feats], epicRows: [...bag.epicRows], epicRowAll: bag.epicRowAll,
@@ -87,26 +95,148 @@ function writeFilters() {
     localStorage.setItem(FILTER_KEY, JSON.stringify({ v: 2, boards }))
   } catch { /* storage full or blocked — filters stay for this session */ }
 }
-function persistActive() {
-  if (!activeScope) return
-  filterBags.set(activeScope, {
+function storedBag(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || 'null')
+    const raw = saved?.boards?.[key]
+    return raw ? bagFrom(raw) : null
+  } catch { return null }
+}
+function cloneBag(bag) {
+  return {
+    labels: new Set(bag?.labels ?? []),
+    owners: new Set(bag?.owners ?? []),
+    kpis: new Set(bag?.kpis ?? []),
+    commit: new Set(bag?.commit ?? []),
+    feats: new Set(bag?.feats ?? []),
+    epicRows: new Set(bag?.epicRows ?? []),
+    epicRowAll: !!bag?.epicRowAll,
+  }
+}
+function liveBag() {
+  return {
     labels: S.filters.labels, owners: S.filters.owners, kpis: S.filters.kpis, commit: S.filters.commit,
     feats: S.featSel, epicRows: S.epicRowSel, epicRowAll: !!S.epicRowAll,
-  })
+  }
+}
+function chipCount(bag) {
+  if (!bag) return 0
+  return (bag.labels?.size ?? 0) + (bag.owners?.size ?? 0) + (bag.kpis?.size ?? 0) + (bag.commit?.size ?? 0) + (bag.feats?.size ?? 0)
+}
+/** Drop per-view copies so a filter the user removed cannot be applied again later. */
+function forgetLegacy(epicId) {
+  const id = Number(epicId)
+  if (!id) return
+  for (const view of ['kanban', 'gantt', 'sheet']) filterBags.delete(`${view}:${id}`)
+}
+function savedBag(key) {
+  return filterBags.get(key) || storedBag(key) || null
+}
+function persistActive() {
+  if (!activeScope || boundScope !== activeScope) return
+  const next = cloneBag(liveBag())
+  filterBags.set(activeScope, next)
+  const m = /^epic:(\d+)$/.exec(activeScope)
+  if (m) forgetLegacy(m[1])
   writeFilters()
 }
-/** Save the board we are leaving, then load the filter for the board now on screen. */
-function useBoardScope() {
-  persistActive()
+/** Write the selection the user just made, including a clear, before the next view change. */
+function rememberFilters() {
+  // Save onto the epic now on screen. Writing into the previous epic's bag
+  // is what made the Epic dropdown jump to a different epic on the next visit.
   const key = scopeKey()
-  if (key === activeScope) return
-  const bag = filterBags.get(key) ?? freshBag()
+  activeScope = key
+  boundScope = key
+  const next = cloneBag(liveBag())
+  filterBags.set(key, next)
+  const m = /^epic:(\d+)$/.exec(key)
+  if (m) forgetLegacy(m[1])
+  writeFilters()
+}
+/** One epic stays on screen. All epics is kept until the user clears it. */
+function keepEpicOnScreen(bag, key, pin) {
+  if (bag.epicRowAll) return bag
+  const m = /^epic:(\d+)$/.exec(key)
+  if (!m) return bag
+  const id = pin || Number(m[1])
+  if (!id) return bag
+  const ids = [...(bag.epicRows ?? [])]
+  if (ids.length === 1 && ids[0] === id) return bag
+  bag.epicRows = new Set([id])
+  bag.epicRowAll = false
+  return bag
+}
+/** The epic the user just clicked is the board we load. Labels stay on that epic. */
+function applyPinnedEpic() {
+  const id = S.pinEpic
+  if (!id) return
+  S.pinEpic = null
+  S.boardEpicId = id
+  S.focusEpicId = id
+}
+function bindFilterBag(key, bag) {
   filterBags.set(key, bag)
   S.filters = { labels: bag.labels, owners: bag.owners, kpis: bag.kpis, commit: bag.commit }
   S.featSel = bag.feats
   S.epicRowSel = bag.epicRows
   S.epicRowAll = bag.epicRowAll
   activeScope = key
+  boundScope = key
+}
+/**
+ * Save the epic we are leaving, then load the filter for the epic now on screen.
+ * A stale paint returns without writing either bag.
+ */
+function useBoardScope(seq) {
+  if (seq != null && seq !== S.paintSeq) return
+  const pin = S.pinEpic
+  const keepAll = S.epicRowAll
+  // Save the epic we are leaving before the pin replaces the dropdown.
+  if (pin && activeScope && activeScope !== `epic:${pin}` && boundScope === activeScope) persistActive()
+  if (pin) {
+    applyPinnedEpic()
+    if (!keepAll) {
+      S.epicRowAll = false
+      S.epicRowSel = new Set([pin])
+    }
+  }
+  const key = scopeKey()
+  if (!pin && activeScope && activeScope !== key) persistActive()
+  const saved = savedBag(key)
+  // Already on this epic: the controls are the filter. A removed label stays
+  // off, even if an older copy is still sitting in storage.
+  if (key === activeScope && boundScope === key) {
+    let epicFixed = false
+    if (keepAll) {
+      S.epicRowAll = true
+      S.epicRowSel = new Set()
+    } else {
+      const m = /^epic:(\d+)$/.exec(key)
+      const id = pin || (m ? Number(m[1]) : 0)
+      const ids = [...S.epicRowSel]
+      if (id && (S.epicRowAll || ids.length !== 1 || ids[0] !== id)) {
+        S.epicRowAll = false
+        S.epicRowSel = new Set([id])
+        epicFixed = true
+      }
+    }
+    // Controls win. A clear must replace the stored copy, or the next visit
+    // filters the cards with a selection the buttons no longer show.
+    if (keepAll || epicFixed || chipCount(liveBag()) < chipCount(saved)) rememberFilters()
+    return
+  }
+  const bag = keepEpicOnScreen(cloneBag(saved || freshBag()), key, pin)
+  if (keepAll || bag.epicRowAll) {
+    bag.epicRowAll = true
+    bag.epicRows = new Set()
+  }
+  bindFilterBag(key, bag)
+  if (keepAll || bag.epicRowAll) rememberFilters()
+  const m = /^epic:(\d+)$/.exec(key)
+  if (m) {
+    forgetLegacy(m[1])
+    writeFilters()
+  }
 }
 function restoreFilters() {
   try {
@@ -115,7 +245,11 @@ function restoreFilters() {
     const saved = JSON.parse(raw)
     const boards = saved?.boards
     if (!boards || typeof boards !== 'object') return
-    for (const [key, bag] of Object.entries(boards)) filterBags.set(key, bagFrom(bag))
+    for (const [key, bag] of Object.entries(boards)) {
+      if (/^(kanban|gantt|sheet):/.test(key)) continue
+      filterBags.set(key, bagFrom(bag))
+    }
+    writeFilters()
   } catch { /* corrupt state is worth less than a clean start */ }
 }
 function rowsInScope() {
@@ -488,7 +622,7 @@ async function boot() {
   S.epicSel = new Set([...S.epicSel].filter((id) => S.boot.sheets.some((x) => x.id === id)))
   try { S.admin = (await api('/api/admin/session')).admin } catch {}
   renderRail()
-  await go('kanban')
+  await openKanban()
   loadComponentEpics().then(() => renderRail()).catch(() => {})
   if (!S.liveTimer) {
     S.liveTimer = setInterval(() => {
@@ -603,7 +737,7 @@ function componentTree(s, q) {
         b.append(d)
       }
       b.title = desc ? `${r.summary}\n${desc}` : r.summary
-      b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; S.boardEpicId = r.id; go('sheet') }
+      b.onclick = () => { S.sheetId = s.id; S.focusEpicId = r.id; S.boardEpicId = r.id; S.pinEpic = r.id; go('sheet') }
       const acts = el('span', 'acts')
       for (const [label, view] of [['Kanban', 'kanban'], ['Gantt', 'gantt']]) {
         const btn = el('button', 'tb mini', label)
@@ -613,7 +747,9 @@ function componentTree(s, q) {
           S.sheetId = s.id
           S.focusEpicId = r.id
           S.boardEpicId = r.id
-          go(view)
+          S.pinEpic = r.id
+          if (view === 'kanban') openKanban()
+          else go(view)
         }
         acts.append(btn)
       }
@@ -698,7 +834,7 @@ function renderRail() {
     // control should never be invisible.
     const acts = el('div', 'sheetacts')
     for (const [label, title, run] of [
-      ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('kanban') }],
+      ['⊞ Kanban', `Kanban for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); openKanban() }],
       ['▭ Gantt', `Gantt for ${s.name}`, () => { S.sheetId = s.id; S.epicSel = new Set([s.id]); go('gantt') }],
     ]) {
       const btn = el('button', 'tb mini', label)
@@ -717,7 +853,8 @@ function renderRail() {
     const b = el('button', 'navbtn' + (S.view === id ? ' active' : ''))
     b.append(el('span', 'ic', ic), el('span', null, label))
     b.onclick = async () => {
-      if (id === 'kanban' || id === 'gantt') {
+      if (id === 'kanban') { openKanban(); return }
+      if (id === 'gantt') {
         if (!await ensureEpicBoard()) { toast('Select an epic first'); return }
       }
       go(id)
@@ -783,13 +920,35 @@ function sheetMenu(anchor, s) {
 
 let paintFlight = null
 let paintQueued = null
+let paintRunning = false
 
+function clearPageCache() {
+  S.boardCache = null
+  S.ganttCache = null
+  S.commitCache = null
+}
+function openKanban() {
+  // Same entry as the first paint after the page opens. A click from an
+  // epic must not keep the board, the sheet rows, or the filter memory
+  // from the page that was open before.
+  clearPageCache()
+  if (S.sheetId) delete S.sheetRows[S.sheetId]
+  activeScope = null
+  boundScope = null
+  return go('kanban')
+}
 function go(view, opts = {}) {
   // One paint at a time. A filter click that arrives while a paint is
   // waiting is kept and run after it — including a clear that must put
-  // every card back.
+  // every card back. A finished promise must not count as still running,
+  // or the next click only queues and the board never draws the filter.
+  // Every page click drops the last payload. A paint already on the way
+  // is cancelled so it cannot draw that payload after the click.
+  clearPageCache()
+  if (paintRunning) S.paintSeq++
   paintQueued = { view, opts }
-  if (paintFlight) return paintFlight
+  if (paintRunning) return paintFlight
+  paintRunning = true
   const drain = async () => {
     try {
       while (paintQueued) {
@@ -824,8 +983,8 @@ function go(view, opts = {}) {
         }
       }
     } finally {
-      paintFlight = null
       if (paintQueued) paintFlight = drain()
+      else { paintRunning = false; paintFlight = null }
     }
   }
   paintFlight = drain()
@@ -888,7 +1047,9 @@ async function viewSheet(opts = {}) {
   let rows = opts.reuse ? S.sheetRows[S.sheetId] : null
   if (!rows?.length) {
     rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
+    if (!fresh(seq)) return
   }
+  if (!fresh(seq)) return
   S.rows = rows
   S.sheetRows[S.sheetId] = rows
   const isComponent = !!sheet.component_id
@@ -906,7 +1067,7 @@ async function viewSheet(opts = {}) {
     S.focusEpicId = epicRow.id
     S.boardEpicId = epicRow.id
   }
-  useBoardScope()
+  useBoardScope(seq)
   const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
   const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
 
@@ -934,8 +1095,8 @@ async function viewSheet(opts = {}) {
     ...epicPeople,
     'spacer',
     ...jiraButtons({ sheetId: S.sheetId, label: sheet.name, dirty: sheet.dirty }),
-    { label: '⊞ Kanban', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('kanban') } },
-    { label: '▭ Gantt', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('gantt') } },
+    { label: '⊞ Kanban', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; S.pinEpic = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); openKanban() } },
+    { label: '▭ Gantt', onClick: () => { S.boardEpicId = epicFocus?.id ?? null; S.pinEpic = epicFocus?.id ?? null; if (!epicFocus) S.epicSel = new Set([S.sheetId]); go('gantt') } },
     { label: '⬇ Export', onClick: (e) => exportMenu(e) },
   ])
 
@@ -1021,12 +1182,14 @@ async function viewSheet(opts = {}) {
     ? (epicFocus ? rows.filter((r) => r.id !== epicFocus.id && epicUnder(r, epicFocus.id, rows)) : [])
     : rows
   const epicWork = gridRows.slice()
+  // Narrow the grid only. Replacing S.featSel here used to drop the saved feature filter on the way back to Kanban.
+  let gridFeatSel = S.featSel
   if (epicRow && S.featSel.size) {
     const mine = new Set(rows.filter((r) => r.level === 'feat' && (r.parentId === epicRow.id || epicUnder(r, epicRow.id, rows))).map((r) => r.id))
     const kept = [...S.featSel].filter((id) => id === -1 || mine.has(id))
-    if (kept.length !== S.featSel.size) S.featSel = new Set(kept)
+    if (kept.length !== S.featSel.size) gridFeatSel = new Set(kept)
   }
-  if (S.featSel.size) {
+  if (gridFeatSel.size) {
     const byId = new Map(rows.map((r) => [r.id, r]))
     const featOf = (r) => {
       let cur = r
@@ -1038,8 +1201,8 @@ async function viewSheet(opts = {}) {
     }
     gridRows = gridRows.filter((r) => {
       const feat = featOf(r)
-      if (S.featSel.has(-1)) return feat == null
-      return feat != null && S.featSel.has(feat)
+      if (gridFeatSel.has(-1)) return feat == null
+      return feat != null && gridFeatSel.has(feat)
     })
   }
   const filtering = S.filters.owners.size || S.filters.labels.size || S.filters.commit.size
@@ -1508,7 +1671,11 @@ function sheetFilterBar(shown, total, rows, epicId) {
           const k = keyOf(o)
           const btn = el('button')
           btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-          btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('sheet', { reuse: true }) }
+          btn.onclick = () => {
+            const cur = S.filters[kind]
+            cur.has(k) ? cur.delete(k) : cur.add(k)
+            rememberFilters(); close(); go('sheet', { reuse: true })
+          }
           box.append(btn)
         }
       }
@@ -1517,7 +1684,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
       if (sel.size) {
         p.append(el('div', 'sep'))
         const c = el('button', null, 'Clear')
-        c.onclick = () => { sel.clear(); close(); go('sheet', { reuse: true }) }
+        c.onclick = () => { S.filters[kind] = new Set(); rememberFilters(); close(); go('sheet', { reuse: true }) }
         p.append(c)
       }
     })
@@ -1553,9 +1720,11 @@ function sheetFilterBar(shown, total, rows, epicId) {
       const btn = el('button')
       btn.append(el('span', null, on ? '☑' : '☐'), el('span', null, label))
       btn.onclick = () => {
-        if (k === 'committed') commit.has('committed') ? commit.delete('committed') : commit.add('committed')
-        else if (commit.has('deferred') || commit.has('blank')) { commit.delete('deferred'); commit.delete('blank') }
-        else { commit.add('deferred'); commit.add('blank') }
+        const cur = S.filters.commit
+        if (k === 'committed') cur.has('committed') ? cur.delete('committed') : cur.add('committed')
+        else if (cur.has('deferred') || cur.has('blank')) { cur.delete('deferred'); cur.delete('blank') }
+        else { cur.add('deferred'); cur.add('blank') }
+        rememberFilters()
         close()
         go('sheet', { reuse: true })
       }
@@ -1564,7 +1733,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
     if (commitOn) {
       p.append(el('div', 'sep'))
       const c = el('button', null, 'Clear')
-      c.onclick = () => { commit.clear(); close(); go('sheet', { reuse: true }) }
+      c.onclick = () => { S.filters.commit = new Set(); rememberFilters(); close(); go('sheet', { reuse: true }) }
       p.append(c)
     }
   })
@@ -1572,7 +1741,11 @@ function sheetFilterBar(shown, total, rows, epicId) {
   bar.append(el('span', null, `${shown} of ${total} FEATs and tasks`))
   if (S.filters.owners.size || S.filters.labels.size || commit.size || S.featSel.size) {
     const c = el('button', 'tb', 'clear')
-    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); S.featSel.clear(); go('sheet', { reuse: true }) }
+    c.onclick = () => {
+      S.filters = { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() }
+      S.featSel = new Set()
+      rememberFilters(); go('sheet', { reuse: true })
+    }
     bar.append(c)
   }
 }
@@ -1789,7 +1962,11 @@ async function doStage(r, stage, override, statusName) {
         && [...document.querySelectorAll('.card')].some((c) => c.textContent.includes(r.summary))
       if (!stillThere) {
         toastUndo(`${rowName(r)} moved to ${STAGE_LABEL[stage]} but is hidden by the active filter.`,
-          async () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); await go('kanban') })
+          async () => {
+            S.filters = { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() }
+            rememberFilters()
+            await openKanban()
+          })
       }
     }
   } catch (e) {
@@ -2828,13 +3005,13 @@ function featFilterNode(feats, dest = 'gantt') {
         else if (sel.size === 0) { S.featSel = new Set(feats.map((x) => x.id)); S.featSel.delete(f.id) }
         else if (sel.has(f.id)) { sel.delete(f.id); if (sel.size === 0) S.featSel = new Set([-1]) }
         else { sel.add(f.id); if (sel.size === feats.length) sel.clear() }
-        close(); go(dest, { reuse: true })
+        rememberFilters(); close(); go(dest, { reuse: true })
       }
       p.append(btn)
     }
     p.append(el('div', 'sep'))
-    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go(dest, { reuse: true }) }
-    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go(dest, { reuse: true }) }
+    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); rememberFilters(); close(); go(dest, { reuse: true }) }
+    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); rememberFilters(); close(); go(dest, { reuse: true }) }
     p.append(allB, noneB)
   })
   return b
@@ -2864,60 +3041,54 @@ function epicChoice() {
   const epics = sheetEpics()
   if (!epics.length) return []
   if (S.epicRowAll) return epics.map((e) => e.id)
-  const picked = [...S.epicRowSel].filter((id) => epics.some((e) => e.id === id))
-  if (picked.length) return picked
   if (S.boardEpicId && epics.some((e) => e.id === S.boardEpicId)) return [S.boardEpicId]
-  return epics.map((e) => e.id)
+  const picked = [...S.epicRowSel].filter((id) => epics.some((e) => e.id === id))
+  if (picked.length === 1) return [picked[0]]
+  return [epics[0].id]
 }
 function epicRowFilterNode(dest) {
   const epics = sheetEpics()
-  const chosen = new Set(epicChoice())
-  const all = epics.length > 0 && chosen.size === epics.length
-  const one = epics.find((e) => chosen.has(e.id))
-  const b = el('button', 'tb', all ? 'Epics: all ▾' : chosen.size === 1
-    ? `Epic: ${(one?.summary ?? '1').slice(0, 22)} ▾`
-    : `Epics: ${chosen.size} ▾`)
-  b.setAttribute('aria-pressed', String(!all && chosen.size > 0))
-  b.title = 'Show one epic, several, or every epic on this component'
+  const allOn = !!S.epicRowAll
+  const chosenId = allOn ? null : epicChoice()[0]
+  const one = epics.find((e) => e.id === chosenId)
+  const b = el('button', 'tb', allOn ? 'Epics: all ▾' : `Epic: ${(one?.summary ?? 'epic').slice(0, 22)} ▾`)
+  b.title = allOn ? 'Every epic on this component' : 'Show this epic'
   b.onclick = (e) => popover(e.currentTarget, (p, close) => {
     p.style.minWidth = '260px'
-    p.append(el('div', 'hd', 'Show epics'))
-    const apply = (next, allOn) => {
-      S.epicRowAll = allOn
-      S.epicRowSel = next
-      if (next.size === 1) {
-        const id = [...next][0]
-        S.boardEpicId = id
-        S.focusEpicId = id
-      }
+    p.append(el('div', 'hd', 'Epic'))
+    const allB = el('button', null, allOn ? '☑ All epics' : '☐ All epics')
+    allB.onclick = () => {
+      S.epicRowAll = true
+      S.epicRowSel = new Set()
       close()
+      rememberFilters()
       go(dest)
     }
+    const clearB = el('button', null, 'Clear all epics')
+    clearB.onclick = () => {
+      const id = S.boardEpicId || S.focusEpicId || epics[0]?.id
+      S.epicRowAll = false
+      S.epicRowSel = id ? new Set([id]) : new Set()
+      close()
+      rememberFilters()
+      go(dest)
+    }
+    p.append(allB, clearB, el('div', 'sep'))
     for (const epic of epics) {
-      const on = chosen.has(epic.id)
       const btn = el('button')
-      btn.append(el('span', null, on ? '☑' : '☐'), el('span', null, epic.summary))
+      btn.append(el('span', null, !allOn && epic.id === chosenId ? '☑' : '☐'), el('span', null, epic.summary))
       if (epic.issueKey) btn.append(keyLink(epic.issueKey, 'key'))
       btn.onclick = () => {
-        const next = new Set(chosen)
-        if (all) {
-          next.clear()
-          for (const x of epics) if (x.id !== epic.id) next.add(x.id)
-          apply(next, false)
-        } else if (next.has(epic.id)) {
-          next.delete(epic.id)
-          apply(next, next.size === 0)
-        } else {
-          next.add(epic.id)
-          apply(next, next.size === epics.length)
-        }
+        S.epicRowAll = false
+        S.epicRowSel = new Set([epic.id])
+        S.boardEpicId = epic.id
+        S.focusEpicId = epic.id
+        close()
+        rememberFilters()
+        go(dest)
       }
       p.append(btn)
     }
-    p.append(el('div', 'sep'))
-    const allB = el('button', null, 'All epics')
-    allB.onclick = () => apply(new Set(), true)
-    p.append(allB)
   })
   return b
 }
@@ -2933,7 +3104,8 @@ function featsOnEpic(feats) {
 function epicScopeLabel() {
   const epics = sheetEpics()
   const ids = epicChoice()
-  if (!ids.length || ids.length === epics.length) return 'all epics'
+  if (S.epicRowAll || (ids.length > 1 && ids.length === epics.length)) return 'all epics'
+  if (!ids.length) return epics[0]?.summary ?? 'epic'
   if (ids.length === 1) return epics.find((e) => e.id === ids[0])?.summary ?? '1 epic'
   return `${ids.length} epics`
 }
@@ -2977,15 +3149,12 @@ function filterCommit(d) {
 }
 async function viewCommit(opts = {}) {
   const seq = S.paintSeq
-  useBoardScope()
-  const cacheKey = epicSelParam()
-  let raw = opts.reuse && S.commitCache?.key === cacheKey ? S.commitCache.data : null
-  if (!raw) {
-    const qs = new URLSearchParams()
-    if (epicSelParam()) qs.set('sheetIds', epicSelParam())
-    raw = await api('/api/commit-board?' + qs)
-    S.commitCache = { key: cacheKey, data: raw }
-  }
+  if (!fresh(seq)) return
+  useBoardScope(seq)
+  const qs = new URLSearchParams()
+  if (epicSelParam()) qs.set('sheetIds', epicSelParam())
+  const raw = await api('/api/commit-board?' + qs)
+  if (!fresh(seq)) return
   const d = filterCommit(raw)
   topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
     epicFilterButton(),
@@ -3144,10 +3313,14 @@ function filterBar(shown, total, which) {
         const k = keyOf(o)
         const btn = el('button')
         btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go(S.view, { reuse: true }) }
+        btn.onclick = () => {
+          const cur = S.filters[kind]
+          cur.has(k) ? cur.delete(k) : cur.add(k)
+          rememberFilters(); close(); go(S.view, { reuse: true })
+        }
         p.append(btn)
       }
-      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { sel.clear(); close(); go(S.view, { reuse: true }) }; p.append(c) }
+      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { S.filters[kind] = new Set(); rememberFilters(); close(); go(S.view, { reuse: true }) }; p.append(c) }
     })
     bar.append(b)
   }
@@ -3166,7 +3339,11 @@ function filterBar(shown, total, which) {
   bar.append(shownEl)
   if (activeFilters) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); S.filters.commit.clear(); go(S.view, { reuse: true }) }
+    c.onclick = () => {
+      S.filters = { labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set() }
+      S.featSel = new Set()
+      rememberFilters(); go(S.view, { reuse: true })
+    }
     bar.append(c)
   }
 }
@@ -3202,7 +3379,7 @@ function filterBoard(d) {
     rows: (c.rows ?? []).filter((r) => {
       if (allowed) {
         const epic = taskEpic(r)
-        if (!epic || !allowed.has(epic.id)) return false
+        if (epic && !allowed.has(epic.id)) return false
       }
       return rowPassesFeat(r) && rowPassesFilters(r)
     }),
@@ -3231,26 +3408,33 @@ function filterBoard(d) {
 async function viewKanban(opts = {}) {
   const seq = S.paintSeq
   const pinnedBoard = !!opts.pinned
+  const wanted = S.pinEpic || S.boardEpicId || S.focusEpicId
+  // Landing always loads the sheet, then the board. Do that on every visit,
+  // including the click from an epic. Never paint a board kept from before.
+  if (S.sheetId) {
+    try {
+      const loaded = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
+      if (seq !== S.paintSeq) return
+      S.sheetRows[S.sheetId] = loaded
+    } catch { /* the board request below is the list the cards come from */ }
+  }
   if (pinnedBoard) await ensureEpicBoard()
   else if (!await ensureEpicBoard()) {
-    useBoardScope()
     if (!fresh(seq)) return
+    useBoardScope(seq)
     topbar(['⊞ Kanban', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Kanban shows that epic only.'))
     return
   }
-  useBoardScope()
-  const epicIds = epicChoice()
-  const cacheKey = [S.sheetId, pinnedBoard ? 'p' : 'k'].join('|')
-  let raw = opts.reuse && S.boardCache?.key === cacheKey && usableBoard(S.boardCache.data) ? S.boardCache.data : null
-  if (!raw) {
-    const qs = new URLSearchParams()
-    if (pinnedBoard) qs.set('pinned', '1')
-    if (S.sheetId) qs.set('sheetIds', String(S.sheetId))
-    raw = await api('/api/board?' + qs)
-    if (usableBoard(raw)) S.boardCache = { key: cacheKey, data: raw }
-  }
+  if (!fresh(seq)) return
+  if (wanted) { S.boardEpicId = wanted; S.focusEpicId = wanted }
+  useBoardScope(seq)
+  const qs = new URLSearchParams()
+  if (pinnedBoard) qs.set('pinned', '1')
+  if (S.sheetId) qs.set('sheetIds', String(S.sheetId))
+  const raw = await api('/api/board?' + qs)
+  if (!fresh(seq)) return
   const d = filterBoard(raw)
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
@@ -3276,14 +3460,6 @@ async function viewKanban(opts = {}) {
       } },
     ...jiraButtons({ label: `Kanban — ${epicSelLabel()}` }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
-  filterBar(d.shown, d.total, ['commit', 'labels', 'owners'])
-  const bar = $('#subbar')
-  bar.append(el('span', null, `· ${kanbanUpdated}/${boardRows.length} updated since the last standup clear`))
-  if (d.notCommitted && !S.boardEpicId) {
-    const n = el('span', null, `· ${d.notCommitted} not committed — decide those on the Commit board`)
-    n.style.opacity = '.75'
-    bar.append(n)
-  }
 
   if (!fresh(seq)) return
   $('#view').classList.add('boardhost')
@@ -3292,6 +3468,16 @@ async function viewKanban(opts = {}) {
   // every task. A filtered payload with no cards is never the thing we draw.
   const paintBoard = (strip) => {
     const shown = filterBoard(raw)
+    const shownRows = shown.columns.flatMap((c) => c.rows)
+    const updated = shownRows.filter((r) => r.commentedSinceClear).length
+    filterBar(shown.shown ?? shownRows.length, shown.total, ['commit', 'labels', 'owners'])
+    const bar = $('#subbar')
+    bar.append(el('span', null, `· ${updated}/${shownRows.length} updated since the last standup clear`))
+    if (shown.notCommitted && !S.boardEpicId) {
+      const note = el('span', null, `· ${shown.notCommitted} not committed — decide those on the Commit board`)
+      note.style.opacity = '.75'
+      bar.append(note)
+    }
     const host = el('div', 'cols')
     for (const c of shown.columns ?? []) {
       const col = el('div', 'col')
@@ -3371,18 +3557,7 @@ async function viewKanban(opts = {}) {
   paintBoard(null)
   const strip = await businessStrip()
   if (!fresh(seq)) return
-  const shown = paintBoard(strip)
-  filterBar(shown.shown ?? boardCardCount(shown), shown.total, ['commit', 'labels', 'owners'])
-  {
-    const again = $('#subbar')
-    const n = boardCardCount(shown)
-    again.append(el('span', null, `· ${shown.columns.flatMap((c) => c.rows).filter((r) => r.commentedSinceClear).length}/${n} updated since the last standup clear`))
-    if (shown.notCommitted && !S.boardEpicId) {
-      const note = el('span', null, `· ${shown.notCommitted} not committed — decide those on the Commit board`)
-      note.style.opacity = '.75'
-      again.append(note)
-    }
-  }
+  paintBoard(strip)
 }
 
 /**
@@ -3538,7 +3713,12 @@ function buildGanttFilterBar(d, shownCount) {
   fb.append(cnt)
   if (active) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.featSel.clear(); S.filters.labels.clear(); S.filters.owners.clear(); go('gantt') }
+    c.onclick = () => {
+      S.filters.labels = new Set()
+      S.filters.owners = new Set()
+      S.featSel = new Set()
+      rememberFilters(); go('gantt')
+    }
     fb.append(c)
   }
   return fb
@@ -3607,29 +3787,27 @@ function filterGantt(d) {
 }
 async function viewGantt(opts = {}) {
   const seq = S.paintSeq
+  const wanted = S.pinEpic || S.boardEpicId || S.focusEpicId
   if (!await ensureEpicBoard()) {
-    useBoardScope()
     if (!fresh(seq)) return
+    useBoardScope(seq)
     topbar(['▭ Gantt', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Gantt shows that epic only.'))
     return
   }
+  if (!fresh(seq)) return
+  if (wanted) { S.boardEpicId = wanted; S.focusEpicId = wanted }
   S.ganttColor = 'feat'
-  useBoardScope()
+  useBoardScope(seq)
   const epicIds = epicChoice()
-  const cacheKey = [S.sheetId, epicIds.join(',')].join('|')
-  let raw = opts.reuse && S.ganttCache?.key === cacheKey ? S.ganttCache.data : null
-  if (!raw) {
-    const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
-    if (epicIds.length) qs.set('epicIds', epicIds.join(','))
-    raw = await api('/api/gantt?' + qs)
-    S.ganttCache = { key: cacheKey, data: raw }
-  }
-  const d = filterGantt(raw)
+  const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
+  if (epicIds.length) qs.set('epicIds', epicIds.join(','))
+  const raw = await api('/api/gantt?' + qs)
   if (!fresh(seq)) return
   const biz = await businessStrip()
   if (!fresh(seq)) return
+  const d = filterGantt(raw)
   topbar(['▭ Gantt',
     { el: el('span', 'ekey', epicScopeLabel()) },
     'spacer',
@@ -3659,13 +3837,21 @@ async function viewGantt(opts = {}) {
         const k = keyOf(o)
         const btn = el('button')
         btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt', { reuse: true }) }
+        btn.onclick = () => {
+          const cur = label === 'Labels' ? S.filters.labels : S.filters.owners
+          cur.has(k) ? cur.delete(k) : cur.add(k)
+          rememberFilters(); close(); go('gantt', { reuse: true })
+        }
         p.append(btn)
       }
       if (sel.size) {
         p.append(el('div', 'sep'))
         const c = el('button', null, 'Clear')
-        c.onclick = () => { sel.clear(); close(); go('gantt', { reuse: true }) }
+        c.onclick = () => {
+          if (label === 'Labels') S.filters.labels = new Set()
+          else S.filters.owners = new Set()
+          rememberFilters(); close(); go('gantt', { reuse: true })
+        }
         p.append(c)
       }
     })

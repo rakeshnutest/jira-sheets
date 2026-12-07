@@ -3359,7 +3359,8 @@ function usableBoard(d) {
 function taskEpic(r) {
   const rows = S.sheetRows[r.sheetId] ?? S.sheetRows[S.sheetId] ?? []
   const byId = new Map(rows.map((x) => [x.id, x]))
-  let id = r.id
+  // The card may be the task itself, or only its parent may be in the sheet list.
+  let id = byId.has(r.id) ? r.id : (r.parentId ?? r.feat?.id)
   let guard = 0
   while (id && guard++ < 12) {
     const row = byId.get(id)
@@ -3371,15 +3372,15 @@ function taskEpic(r) {
 }
 function filterBoard(d) {
   const chips = S.filters.labels.size || S.filters.owners.size || S.filters.commit.size || S.filters.kpis.size
-  // A label, owner, or commit filter searches every epic on the component.
-  // With no such filter, the board stays on the epic selected in the header.
-  const allowed = chips || S.view === 'pinned' ? null : new Set(epicChoice())
+  // All epics shows the whole component. One epic shows only that epic.
+  // Labels and owners narrow those cards; they do not drop the epic choice.
+  const allowed = S.epicRowAll || S.view === 'pinned' ? null : new Set(epicChoice())
   const columns = (d.columns ?? []).map((c) => ({
     ...c,
     rows: (c.rows ?? []).filter((r) => {
       if (allowed) {
         const epic = taskEpic(r)
-        if (epic && !allowed.has(epic.id)) return false
+        if (!epic || !allowed.has(epic.id)) return false
       }
       return rowPassesFeat(r) && rowPassesFilters(r)
     }),

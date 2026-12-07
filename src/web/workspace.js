@@ -781,35 +781,79 @@ function sheetMenu(anchor, s) {
   })
 }
 
-async function go(view) {
-  const seq = ++S.paintSeq
-  const same = view === S.view && $('#view').children.length > 0
-  const scroller = $('#view')
-  const top = scroller.scrollTop
-  const left = scroller.scrollLeft
-  hideHover()
-  if (!same) {
-    scroller.classList.remove('boardhost', 'gantthost')
-    $('#epic').hidden = true; $('#subbar').hidden = true
-    $('#subbar').style.background = ''; $('#subbar').style.color = ''
+let paintFlight = null
+let paintQueued = null
+
+function go(view, opts = {}) {
+  // One paint at a time. A filter click that arrives while a paint is
+  // waiting is kept and run after it — including a clear that must put
+  // every card back.
+  paintQueued = { view, opts }
+  if (paintFlight) return paintFlight
+  const drain = async () => {
+    try {
+      while (paintQueued) {
+        const job = paintQueued
+        paintQueued = null
+        const seq = ++S.paintSeq
+        const same = job.view === S.view && $('#view').children.length > 0
+        const scroller = $('#view')
+        const top = scroller.scrollTop
+        const left = scroller.scrollLeft
+        hideHover()
+        if (!same) {
+          scroller.classList.remove('boardhost', 'gantthost')
+          $('#epic').hidden = true; $('#subbar').hidden = true
+          $('#subbar').style.background = ''; $('#subbar').style.color = ''
+        }
+        S.view = job.view
+        renderRail()
+        try {
+          if (job.view === 'sheet') await viewSheet(job.opts)
+          else if (job.view === 'commit') await viewCommit(job.opts)
+          else if (job.view === 'kanban') await viewKanban(job.opts)
+          else if (job.view === 'pinned') await viewKanban({ ...job.opts, pinned: true })
+          else if (job.view === 'gantt') await viewGantt(job.opts)
+          else if (job.view === 'git') await viewGit()
+          else if (job.view === 'admin') await viewAdmin()
+          if (seq === S.paintSeq && same) { scroller.scrollTop = top; scroller.scrollLeft = left }
+        } catch (e) {
+          if (seq !== S.paintSeq) continue
+          console.error(`view "${job.view}" failed`, e)
+          $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`
+        }
+      }
+    } finally {
+      paintFlight = null
+      if (paintQueued) paintFlight = drain()
+    }
   }
-  S.view = view
-  renderRail()
-  try {
-    if (view === 'sheet') await viewSheet()
-    else if (view === 'commit') await viewCommit()
-    else if (view === 'kanban') await viewKanban()
-    else if (view === 'pinned') await viewKanban({ pinned: true })
-    else if (view === 'gantt') await viewGantt()
-    else if (view === 'git') await viewGit()
-    else if (view === 'admin') await viewAdmin()
-    if (seq !== S.paintSeq) return
-    if (same) { scroller.scrollTop = top; scroller.scrollLeft = left }
-  } catch (e) {
-    if (seq !== S.paintSeq) return
-    console.error(`view "${view}" failed`, e)
-    $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`
+  paintFlight = drain()
+  return paintFlight
+}
+
+function rowPassesFeat(r) {
+  if (!S.featSel.size) return true
+  if (S.featSel.has(-1)) return false
+  if (r.level === 'feat') return S.featSel.has(r.id)
+  const id = r.feat?.id
+  return id != null && S.featSel.has(id)
+}
+function rowPassesFilters(r) {
+  if (S.filters.labels.size && !(r.labels ?? []).some((l) => S.filters.labels.has(l))) return false
+  if (S.filters.owners.size) {
+    const name = r.values?.owner?.name
+    if (!name || !S.filters.owners.has(name)) return false
   }
+  if (S.filters.commit.size) {
+    const bucket = r.committed === 1 ? 'committed' : r.committed === 0 ? 'deferred' : 'blank'
+    if (!S.filters.commit.has(bucket)) return false
+  }
+  if (S.filters.kpis.size) {
+    const ids = new Set((r.values?.kpi_alignment ?? []).map((x) => x.id))
+    if (![...S.filters.kpis].some((k) => ids.has(k))) return false
+  }
+  return true
 }
 async function reload() {
   S.boot = await api('/api/app/bootstrap')
@@ -836,12 +880,15 @@ function topbar(items) {
 /* ======================= SHEET ======================= */
 function fresh(seq) { return seq === S.paintSeq }
 
-async function viewSheet() {
+async function viewSheet(opts = {}) {
   const seq = S.paintSeq
   if (!S.sheetId) { $('#view').innerHTML = '<div class="empty">No components yet — use + in the rail to accept one from Jira.</div>'; return }
   const sheet = S.boot.sheets.find((s) => s.id === S.sheetId)
   if (!sheet) { S.sheetId = S.boot.sheets[0]?.id ?? null; return viewSheet() }
-  let { rows } = await api(`/api/sheets/${S.sheetId}/rows`)
+  let rows = opts.reuse ? S.sheetRows[S.sheetId] : null
+  if (!rows?.length) {
+    rows = (await api(`/api/sheets/${S.sheetId}/rows`)).rows
+  }
   S.rows = rows
   S.sheetRows[S.sheetId] = rows
   const isComponent = !!sheet.component_id
@@ -973,18 +1020,6 @@ async function viewSheet() {
   let gridRows = isComponent
     ? (epicFocus ? rows.filter((r) => r.id !== epicFocus.id && epicUnder(r, epicFocus.id, rows)) : [])
     : rows
-  const rowMatches = (r) => {
-    if (S.filters.owners.size) {
-      const name = r.values?.owner?.name
-      if (!name || !S.filters.owners.has(name)) return false
-    }
-    if (S.filters.labels.size && ![...S.filters.labels].some((l) => (r.labels ?? []).includes(l))) return false
-    if (S.filters.commit.size) {
-      const bucket = r.committed === 1 ? 'committed' : r.committed === 0 ? 'deferred' : 'blank'
-      if (!S.filters.commit.has(bucket)) return false
-    }
-    return true
-  }
   const epicWork = gridRows.slice()
   if (epicRow && S.featSel.size) {
     const mine = new Set(rows.filter((r) => r.level === 'feat' && (r.parentId === epicRow.id || epicUnder(r, epicRow.id, rows))).map((r) => r.id))
@@ -1009,17 +1044,27 @@ async function viewSheet() {
   }
   const filtering = S.filters.owners.size || S.filters.labels.size || S.filters.commit.size
   if (filtering) {
+    const byId = new Map(rows.map((r) => [r.id, r]))
     const keep = new Set()
     for (const r of gridRows) {
-      if (!rowMatches(r)) continue
+      if (!rowPassesFilters(r)) continue
       keep.add(r.id)
       let p = r.parentId
-      while (p) { keep.add(p); p = rows.find((x) => x.id === p)?.parentId }
+      let guard = 0
+      while (p && guard++ < 12) { keep.add(p); p = byId.get(p)?.parentId }
     }
     gridRows = gridRows.filter((r) => keep.has(r.id))
   }
   sheetFilterBar(gridRows.length, isComponent ? rows.filter((r) => epicFocus && epicUnder(r, epicFocus.id, rows)).length : rows.length, rows, epicRow?.id ?? null)
-  for (const r of gridRows) if (visible(r)) tb.append(rowTr(r, rows, custom))
+  let painted = 0
+  for (const r of gridRows) if (visible(r)) { tb.append(rowTr(r, rows, custom)); painted++ }
+  if (filtering && !painted) {
+    const tr = el('tr')
+    const td = el('td', null, 'No rows match this filter.')
+    td.colSpan = cols.length
+    tr.append(td)
+    tb.append(tr)
+  }
   t.append(tb)
 
   const wrap = el('div')
@@ -1088,7 +1133,7 @@ async function viewSheet() {
   if (!fresh(seq)) return
   $('#view').innerHTML = ''; $('#view').append(wrap)
   renderRail()
-  if (!pullEpicId) return
+  if (opts.reuse || !pullEpicId) return
   S.treeLoaded.add(pullEpicId)
   api(`/api/rows/${pullEpicId}/pull-tree`, { method: 'POST' }).then((pulled) => {
     if (pulled.created) toast(`Pulled ${pulled.created} new issues from Jira`)
@@ -1463,7 +1508,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
           const k = keyOf(o)
           const btn = el('button')
           btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-          btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('sheet') }
+          btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('sheet', { reuse: true }) }
           box.append(btn)
         }
       }
@@ -1472,7 +1517,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
       if (sel.size) {
         p.append(el('div', 'sep'))
         const c = el('button', null, 'Clear')
-        c.onclick = () => { sel.clear(); close(); go('sheet') }
+        c.onclick = () => { sel.clear(); close(); go('sheet', { reuse: true }) }
         p.append(c)
       }
     })
@@ -1486,7 +1531,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
     fold.title = folded ? 'Show the tasks under every FEAT' : 'Hide the tasks under every FEAT'
     fold.onclick = () => {
       for (const f of feats) folded ? S.collapsed.delete(f.id) : S.collapsed.add(f.id)
-      go('sheet')
+      go('sheet', { reuse: true })
     }
     bar.append(fold)
   }
@@ -1512,14 +1557,14 @@ function sheetFilterBar(shown, total, rows, epicId) {
         else if (commit.has('deferred') || commit.has('blank')) { commit.delete('deferred'); commit.delete('blank') }
         else { commit.add('deferred'); commit.add('blank') }
         close()
-        go('sheet')
+        go('sheet', { reuse: true })
       }
       p.append(btn)
     }
     if (commitOn) {
       p.append(el('div', 'sep'))
       const c = el('button', null, 'Clear')
-      c.onclick = () => { commit.clear(); close(); go('sheet') }
+      c.onclick = () => { commit.clear(); close(); go('sheet', { reuse: true }) }
       p.append(c)
     }
   })
@@ -1527,7 +1572,7 @@ function sheetFilterBar(shown, total, rows, epicId) {
   bar.append(el('span', null, `${shown} of ${total} FEATs and tasks`))
   if (S.filters.owners.size || S.filters.labels.size || commit.size || S.featSel.size) {
     const c = el('button', 'tb', 'clear')
-    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); S.featSel.clear(); go('sheet') }
+    c.onclick = () => { S.filters.owners.clear(); S.filters.labels.clear(); S.filters.commit.clear(); S.featSel.clear(); go('sheet', { reuse: true }) }
     bar.append(c)
   }
 }
@@ -2783,13 +2828,13 @@ function featFilterNode(feats, dest = 'gantt') {
         else if (sel.size === 0) { S.featSel = new Set(feats.map((x) => x.id)); S.featSel.delete(f.id) }
         else if (sel.has(f.id)) { sel.delete(f.id); if (sel.size === 0) S.featSel = new Set([-1]) }
         else { sel.add(f.id); if (sel.size === feats.length) sel.clear() }
-        close(); go(dest)
+        close(); go(dest, { reuse: true })
       }
       p.append(btn)
     }
     p.append(el('div', 'sep'))
-    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go(dest) }
-    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go(dest) }
+    const allB = el('button', null, 'Check all'); allB.onclick = () => { S.featSel.clear(); close(); go(dest, { reuse: true }) }
+    const noneB = el('button', null, 'Uncheck all'); noneB.onclick = () => { S.featSel = new Set([-1]); close(); go(dest, { reuse: true }) }
     p.append(allB, noneB)
   })
   return b
@@ -2907,17 +2952,41 @@ const epicSelLabel = () => S.boardEpicId
   : `${S.epicSel.size} epics`
 
 /* ======================= COMMIT BOARD ======================= */
-async function viewCommit() {
+function filterCommit(d) {
+  const columns = (d.columns ?? []).map((c) => {
+    const groups = []
+    for (const g of c.groups ?? []) {
+      const rows = (g.rows ?? []).filter((r) => rowPassesFeat(r) && rowPassesFilters(r))
+      if (rows.length) groups.push({ ...g, rows })
+    }
+    return { ...c, groups, count: groups.reduce((n, g) => n + g.rows.length, 0) }
+  })
+  const shownRows = columns.flatMap((c) => c.groups.flatMap((g) => g.rows))
+  const committed = shownRows.filter((r) => r.committed === 1)
+  const byOwner = new Map()
+  for (const r of committed) {
+    const name = r.values?.owner?.displayName ?? 'unassigned'
+    byOwner.set(name, (byOwner.get(name) ?? 0) + 1)
+  }
+  return {
+    ...d,
+    columns,
+    shown: shownRows.length,
+    capacity: { committed: committed.length, byOwner: [...byOwner.entries()].map(([name, n]) => ({ name, n })) },
+  }
+}
+async function viewCommit(opts = {}) {
   const seq = S.paintSeq
   useBoardScope()
-  const qs = new URLSearchParams()
-  if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
-  if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.filters.kpis.size) qs.set('kpis', [...S.filters.kpis].join(','))
-  if (epicSelParam()) qs.set('sheetIds', epicSelParam())
-  if (featSelParam()) qs.set('featIds', featSelParam())
-  if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
-  const d = await api('/api/commit-board?' + qs)
+  const cacheKey = epicSelParam()
+  let raw = opts.reuse && S.commitCache?.key === cacheKey ? S.commitCache.data : null
+  if (!raw) {
+    const qs = new URLSearchParams()
+    if (epicSelParam()) qs.set('sheetIds', epicSelParam())
+    raw = await api('/api/commit-board?' + qs)
+    S.commitCache = { key: cacheKey, data: raw }
+  }
+  const d = filterCommit(raw)
   topbar(['◫ Commit board', { el: el('span', 'ekey', `${S.boot.workbook.projectKey} · ${epicSelLabel()}`) }, 'spacer',
     epicFilterButton(),
     { el: featFilterNode(d.feats ?? [], 'commit') },
@@ -2989,6 +3058,15 @@ function cardFor(r) {
     bc.title = `FEAT ${r.feat.key ?? ''} ${r.feat.name}`
     c.append(bc)
   }
+  {
+    const epic = taskEpic(r)
+    const chips = S.filters.labels.size || S.filters.owners.size || S.filters.commit.size || S.filters.kpis.size
+    if (epic && chips && S.view === 'kanban' && epic.id !== S.boardEpicId) {
+      const line = el('div', 'featline', epic.summary)
+      line.title = 'This card is on another epic in the component'
+      c.append(line)
+    }
+  }
   if (KIND_LABEL[r.level] && r.level !== 'epic') t.append(el('span', 'kind k-' + r.level, KIND_LABEL[r.level]))
   if (r.spawnTemplate) t.append(el('span', null, '⤷ '))
   t.append(r.issueKey ? keyLink(r.issueKey, 'ckey') : el('span', 'ckey', '—'), document.createTextNode(' '), el('span', 'csum', r.summary))
@@ -3012,7 +3090,7 @@ function cardFor(r) {
   if (pv) { const p = el('span', 'pri', PRI_ICON[pv] ?? ''); p.title = `Priority: ${pv}`; row.append(p) }
   if (r.values?.owner?.displayName) row.append(el('span', 'who', r.values.owner.displayName))
   // Cap the chips: two labels plus a count beats eight chips wrapping.
-  const shownLabels = r.labels.filter((x) => x !== 'committed')
+  const shownLabels = (r.labels ?? []).filter((x) => x !== 'committed')
   for (const l of shownLabels.slice(0, 2)) row.append(labChip(l))
   if (shownLabels.length > 2) {
     const more = el('span', 'chip', `+${shownLabels.length - 2}`)
@@ -3066,10 +3144,10 @@ function filterBar(shown, total, which) {
         const k = keyOf(o)
         const btn = el('button')
         btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go(S.view) }
+        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go(S.view, { reuse: true }) }
         p.append(btn)
       }
-      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { sel.clear(); close(); go(S.view) }; p.append(c) }
+      if (sel.size) { p.append(el('div', 'sep')); const c = el('button', null, 'Clear'); c.onclick = () => { sel.clear(); close(); go(S.view, { reuse: true }) }; p.append(c) }
     })
     bar.append(b)
   }
@@ -3088,12 +3166,68 @@ function filterBar(shown, total, which) {
   bar.append(shownEl)
   if (activeFilters) {
     const c = el('button', 'tb', 'clear all')
-    c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); S.filters.commit.clear(); go(S.view) }
+    c.onclick = () => { S.filters.labels.clear(); S.filters.owners.clear(); S.filters.kpis.clear(); S.filters.commit.clear(); go(S.view, { reuse: true }) }
     bar.append(c)
   }
 }
 
 /* ======================= KANBAN ======================= */
+function boardCardCount(d) {
+  return (d?.columns ?? []).reduce((n, c) => n + (c.rows?.length ?? 0), 0)
+}
+/** A label filter used to come back as columns:[] while total was still 38. That payload cannot restore the board. */
+function usableBoard(d) {
+  return !!d && !(boardCardCount(d) === 0 && (d.total ?? 0) > 0)
+}
+function taskEpic(r) {
+  const rows = S.sheetRows[r.sheetId] ?? S.sheetRows[S.sheetId] ?? []
+  const byId = new Map(rows.map((x) => [x.id, x]))
+  let id = r.id
+  let guard = 0
+  while (id && guard++ < 12) {
+    const row = byId.get(id)
+    if (!row) return null
+    if (row.level === 'epic') return row
+    id = row.parentId
+  }
+  return null
+}
+function filterBoard(d) {
+  const chips = S.filters.labels.size || S.filters.owners.size || S.filters.commit.size || S.filters.kpis.size
+  // A label, owner, or commit filter searches every epic on the component.
+  // With no such filter, the board stays on the epic selected in the header.
+  const allowed = chips || S.view === 'pinned' ? null : new Set(epicChoice())
+  const columns = (d.columns ?? []).map((c) => ({
+    ...c,
+    rows: (c.rows ?? []).filter((r) => {
+      if (allowed) {
+        const epic = taskEpic(r)
+        if (!epic || !allowed.has(epic.id)) return false
+      }
+      return rowPassesFeat(r) && rowPassesFilters(r)
+    }),
+  }))
+  const rows = columns.flatMap((c) => c.rows)
+  const pool = (d.columns ?? []).reduce((n, c) => n + (c.rows?.length ?? 0), 0)
+  const doneLike = ['done', 'testing_done', 'automation_done']
+  const byStage = Object.fromEntries(STAGES.map((st) => [st, rows.filter((r) => r.stage === st).length]))
+  return {
+    ...d,
+    columns,
+    shown: rows.length,
+    total: chips ? pool : rows.length,
+    summary: d.summary ? {
+      ...d.summary,
+      total: rows.length,
+      byStage,
+      blocked: rows.filter((r) => r.blocked).length,
+      overdue: rows.filter((r) => r.overdue).length,
+      dueSoon: rows.filter((r) => r.dueSoon).length,
+      updated: rows.filter((r) => r.commentedSinceClear).length,
+      donePct: rows.length ? Math.round((rows.filter((r) => doneLike.includes(r.stage ?? '')).length / rows.length) * 100) : 0,
+    } : d.summary,
+  }
+}
 async function viewKanban(opts = {}) {
   const seq = S.paintSeq
   const pinnedBoard = !!opts.pinned
@@ -3107,16 +3241,17 @@ async function viewKanban(opts = {}) {
     return
   }
   useBoardScope()
-  const qs = new URLSearchParams()
-  if (pinnedBoard) qs.set('pinned', '1')
-  if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
-  if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
   const epicIds = epicChoice()
-  if (epicIds.length) qs.set('epicIds', epicIds.join(','))
-  else if (epicSelParam()) qs.set('sheetIds', epicSelParam())
-  if (featSelParam()) qs.set('featIds', featSelParam())
-  if (S.filters.commit.size) qs.set('commit', [...S.filters.commit].join(','))
-  const d = await api('/api/board?' + qs)
+  const cacheKey = [S.sheetId, pinnedBoard ? 'p' : 'k'].join('|')
+  let raw = opts.reuse && S.boardCache?.key === cacheKey && usableBoard(S.boardCache.data) ? S.boardCache.data : null
+  if (!raw) {
+    const qs = new URLSearchParams()
+    if (pinnedBoard) qs.set('pinned', '1')
+    if (S.sheetId) qs.set('sheetIds', String(S.sheetId))
+    raw = await api('/api/board?' + qs)
+    if (usableBoard(raw)) S.boardCache = { key: cacheKey, data: raw }
+  }
+  const d = filterBoard(raw)
   const boardRows = d.columns.flatMap((c) => c.rows)
   const kanbanUpdated = boardRows.filter((r) => r.commentedSinceClear).length
   topbar([pinnedBoard ? '📌 Pinned board' : '⊞ Kanban',
@@ -3152,37 +3287,40 @@ async function viewKanban(opts = {}) {
 
   if (!fresh(seq)) return
   $('#view').classList.add('boardhost')
-  const strip = await businessStrip()
-  if (!fresh(seq)) return
-  const host = el('div', 'cols')
-  for (const c of d.columns) {
-    const col = el('div', 'col')
-    const h = el('h3')
-    const bucket = STAGES.includes(c.id) ? c.id : stageForStatus(c.id)
-    h.style.background = `var(--s-${bucket}-bg)`; h.style.color = `var(--s-${bucket}-fg)`
-    h.append(el('span', null, STAGE_ICON[bucket] ?? ''), el('span', null, c.label), el('span', 'n', String(c.rows.length)))
-    col.append(h)
-    const items = el('div', 'items')
-    for (const r of c.rows) items.append(cardFor(r))
-    if (!c.rows.length) items.append(el('div', 'empty', '—'))
-    items.ondragover = (e) => e.preventDefault()
-    items.ondrop = async (e) => {
-      e.preventDefault()
-      const id = Number(e.dataTransfer.getData('text/plain'))
-      const row = d.columns.flatMap((x) => x.rows).find((x) => x.id === id)
-      if (row && row.statusName !== c.id && row.stage !== c.id) {
-        await setStage(row, STAGES.includes(c.id) ? c.id : stageForStatus(c.id), STAGES.includes(c.id) ? undefined : c.id)
+  // Cards are drawn from the full board at this moment, then again after the
+  // release strip loads, so a clear that lands during that wait still shows
+  // every task. A filtered payload with no cards is never the thing we draw.
+  const paintBoard = (strip) => {
+    const shown = filterBoard(raw)
+    const host = el('div', 'cols')
+    for (const c of shown.columns ?? []) {
+      const col = el('div', 'col')
+      const h = el('h3')
+      const bucket = STAGES.includes(c.id) ? c.id : stageForStatus(c.id)
+      h.style.background = `var(--s-${bucket}-bg)`; h.style.color = `var(--s-${bucket}-fg)`
+      h.append(el('span', null, STAGE_ICON[bucket] ?? ''), el('span', null, c.label), el('span', 'n', String(c.rows.length)))
+      col.append(h)
+      const items = el('div', 'items')
+      for (const r of c.rows) {
+        try { items.append(cardFor(r)) } catch (err) { console.error('card', r?.issueKey, err) }
       }
+      if (!c.rows.length) items.append(el('div', 'empty', '—'))
+      items.ondragover = (e) => e.preventDefault()
+      items.ondrop = async (e) => {
+        e.preventDefault()
+        const id = Number(e.dataTransfer.getData('text/plain'))
+        const row = shown.columns.flatMap((x) => x.rows).find((x) => x.id === id)
+        if (row && row.statusName !== c.id && row.stage !== c.id) {
+          await setStage(row, STAGES.includes(c.id) ? c.id : stageForStatus(c.id), STAGES.includes(c.id) ? undefined : c.id)
+        }
+      }
+      col.append(items); host.append(col)
     }
-    col.append(items); host.append(col)
-  }
-  $('#view').innerHTML = ''
-  if (strip) $('#view').append(strip)
-  // The dashboard: one glance answers "how much, and where is it stuck".
-  // Totals follow the active filters, so it always describes what is shown.
-  if (!pinnedBoard && d.summary) {
-    const sm = d.summary
-    const wrap = el('div', 'dashwrap' + (S.dashCollapsed ? ' collapsed' : ''))
+    $('#view').innerHTML = ''
+    if (strip) $('#view').append(strip)
+    if (!pinnedBoard && shown.summary) {
+      const sm = shown.summary
+      const wrap = el('div', 'dashwrap' + (S.dashCollapsed ? ' collapsed' : ''))
     const head = el('div', 'dash-head')
     const tw = el('button', 'ti-twist', S.dashCollapsed ? '▸' : '▾')
     tw.title = S.dashCollapsed ? 'Expand the dashboard' : 'Collapse the dashboard'
@@ -3222,9 +3360,29 @@ async function viewKanban(opts = {}) {
       if (sm.dueSoon) dash.append(tile(sm.dueSoon, 'Due soon', 'dt-warn'))
       wrap.append(dash)
     }
-    $('#view').append(wrap)
+      $('#view').append(wrap)
+    }
+    if (!(shown.columns ?? []).length && (raw.total ?? 0) > 0) {
+      $('#view').append(el('div', 'empty', 'No cards match this filter. Clear it to show every task on this epic.'))
+    }
+    $('#view').append(host)
+    return shown
   }
-  $('#view').append(host)
+  paintBoard(null)
+  const strip = await businessStrip()
+  if (!fresh(seq)) return
+  const shown = paintBoard(strip)
+  filterBar(shown.shown ?? boardCardCount(shown), shown.total, ['commit', 'labels', 'owners'])
+  {
+    const again = $('#subbar')
+    const n = boardCardCount(shown)
+    again.append(el('span', null, `· ${shown.columns.flatMap((c) => c.rows).filter((r) => r.commentedSinceClear).length}/${n} updated since the last standup clear`))
+    if (shown.notCommitted && !S.boardEpicId) {
+      const note = el('span', null, `· ${shown.notCommitted} not committed — decide those on the Commit board`)
+      note.style.opacity = '.75'
+      again.append(note)
+    }
+  }
 }
 
 /**
@@ -3422,7 +3580,32 @@ function placedSpan(b) {
   return { start, eta, left, right }
 }
 
-async function viewGantt() {
+function filterGantt(d) {
+  const chips = S.filters.labels.size || S.filters.owners.size || S.featSel.size || S.ganttKanbanOnly
+  if (!chips) return d
+  const byId = new Map(d.bars.map((b) => [b.id, b]))
+  const keep = new Set()
+  for (const r of d.bars) {
+    if (r.level === 'epic' || r.level === 'feat') continue
+    if (S.ganttKanbanOnly && r.committed !== 1) continue
+    if (!rowPassesFeat(r) || !rowPassesFilters(r)) continue
+    keep.add(r.id)
+    let p = r.parentId
+    let guard = 0
+    while (p && guard++ < 12) { keep.add(p); p = byId.get(p)?.parentId }
+  }
+  const bars = d.bars.filter((b) => keep.has(b.id))
+  const ids = new Set(bars.map((b) => b.id))
+  return {
+    ...d,
+    bars,
+    deps: (d.deps ?? []).filter((e) => ids.has(e.to)).map((e) => ({ ...e, inView: ids.has(e.from) })),
+    criticalCount: bars.filter((b) => b.critical).length,
+    undated: bars.filter((b) => !b.start && !b.eta).length,
+    overdueCount: bars.filter((b) => b.overdue).length,
+  }
+}
+async function viewGantt(opts = {}) {
   const seq = S.paintSeq
   if (!await ensureEpicBoard()) {
     useBoardScope()
@@ -3435,13 +3618,15 @@ async function viewGantt() {
   S.ganttColor = 'feat'
   useBoardScope()
   const epicIds = epicChoice()
-  const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
-  if (epicIds.length) qs.set('epicIds', epicIds.join(','))
-  if (S.featSel.size) qs.set('featIds', [...S.featSel].join(','))
-  if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
-  if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
-  if (S.ganttKanbanOnly) qs.set('committedOnly', '1')
-  const d = await api('/api/gantt?' + qs)
+  const cacheKey = [S.sheetId, epicIds.join(',')].join('|')
+  let raw = opts.reuse && S.ganttCache?.key === cacheKey ? S.ganttCache.data : null
+  if (!raw) {
+    const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
+    if (epicIds.length) qs.set('epicIds', epicIds.join(','))
+    raw = await api('/api/gantt?' + qs)
+    S.ganttCache = { key: cacheKey, data: raw }
+  }
+  const d = filterGantt(raw)
   if (!fresh(seq)) return
   const biz = await businessStrip()
   if (!fresh(seq)) return
@@ -3452,7 +3637,7 @@ async function viewGantt() {
     { el: featFilterNode(featsOnEpic(d.feats ?? [])) },
     { label: '⊞ Kanban items', pressed: S.ganttKanbanOnly,
       title: 'Show exactly what the Kanban shows — committed work only, with the same filters',
-      onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt') } },
+      onClick: () => { S.ganttKanbanOnly = !S.ganttKanbanOnly; go('gantt', { reuse: true }) } },
     { label: '⟳ Recompute', onClick: async () => { const r = await api('/api/schedule/recompute', { method: 'POST' }); toast(`Recomputed ${r.updated} rows · ${r.criticalPath.length} critical`); go('gantt') } },
     ...jiraButtons({ label: `Gantt — ${boardEpicName() ?? 'epic'}` }),
     { label: '⬇ Export', onClick: (e) => exportMenu(e) }])
@@ -3462,7 +3647,7 @@ async function viewGantt() {
     // Critical path and slack are always-on information, not modes; the
     // colour scheme follows the scope. Only the deps overlay stays a toggle.
     const b = el('button', 'tb', 'Dependencies'); b.setAttribute('aria-pressed', String(S.showDeps))
-    b.onclick = () => { S.showDeps = !S.showDeps; go('gantt') }; bar.append(b)
+    b.onclick = () => { S.showDeps = !S.showDeps; go('gantt', { reuse: true }) }; bar.append(b)
   }
   const pick = (label, options, sel, keyOf, labelOf) => {
     const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
@@ -3474,13 +3659,13 @@ async function viewGantt() {
         const k = keyOf(o)
         const btn = el('button')
         btn.append(el('span', null, sel.has(k) ? '☑' : '☐'), el('span', null, labelOf(o)))
-        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt') }
+        btn.onclick = () => { sel.has(k) ? sel.delete(k) : sel.add(k); close(); go('gantt', { reuse: true }) }
         p.append(btn)
       }
       if (sel.size) {
         p.append(el('div', 'sep'))
         const c = el('button', null, 'Clear')
-        c.onclick = () => { sel.clear(); close(); go('gantt') }
+        c.onclick = () => { sel.clear(); close(); go('gantt', { reuse: true }) }
         p.append(c)
       }
     })
@@ -3490,7 +3675,7 @@ async function viewGantt() {
   pick('Owner', knownOwners(rowsInScope()), S.filters.owners, (o) => o.name, (o) => o.displayName)
   for (const z of ['day', 'week', 'month']) {
     const b = el('button', 'tb', z); b.setAttribute('aria-pressed', String(S.ganttZoom === z))
-    b.onclick = () => { S.ganttZoom = z; go('gantt') }; bar.append(b)
+    b.onclick = () => { S.ganttZoom = z; go('gantt', { reuse: true }) }; bar.append(b)
   }
   bar.append(el('span', null,
     `${d.bars.length} bars · ${d.criticalCount} critical · ${d.undated} undated · ${d.holidays.length} holidays`

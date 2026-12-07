@@ -742,16 +742,9 @@ export function registerData(app: FastifyInstance) {
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
       if (!wb) return { columns: [] }
-      const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
-      const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
-      const wantKpis = (req.query.kpis ?? '').split(',').filter(Boolean)
       const cbRaw = (req.query.sheetIds ?? '').split(',').map(Number)
       const cbNone = cbRaw.includes(-1)
       const wantSheets = cbRaw.filter((n) => n > 0)
-      const fbRaw = (req.query.featIds ?? '').split(',').map(Number)
-      const fbNone = fbRaw.includes(-1)
-      const wantFeats = fbRaw.filter((n) => n > 0)
-      const wantCommit = parseCommitFilter(req.query.commit)
 
       const rows = withHydrateCtx(wb.id, () => all<RowRec>(
         `SELECT r.* FROM row r JOIN sheet s ON s.id=r.sheet_id
@@ -759,23 +752,12 @@ export function registerData(app: FastifyInstance) {
         wb.id,
       ).map(hydrate))
 
-      const match = (r: ReturnType<typeof hydrate>) => {
-        if (cbNone || fbNone) return false
+      // Labels, owners, KPIs, FEATs, and commit state are filtered in the page.
+      const visible = rows.filter((r) => {
+        if (cbNone) return false
         if (wantSheets.length && !wantSheets.includes(r.sheetId)) return false
-        if (wantFeats.length && !(r.feat && wantFeats.includes(r.feat.id))) return false
-        if (wantCommit.length && !wantCommit.includes(commitBucket(r.committed))) return false
-        if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
-        if (wantOwners.length) {
-          const o = (r.values['owner'] as { name?: string } | null)?.name
-          if (!o || !wantOwners.includes(o)) return false
-        }
-        if (wantKpis.length) {
-          const k = (r.values['kpi_alignment'] as Array<{ id: string }> | null) ?? []
-          if (!k.some((x) => wantKpis.includes(x.id))) return false
-        }
         return true
-      }
-      const visible = rows.filter(match)
+      })
       const bucket = (c: number | null) => (c === 1 ? 'committed' : c === 0 ? 'deferred' : 'undecided')
       const sheetName = (id: number) =>
         get<{ name: string; epic_issue_key: string | null }>('SELECT name, epic_issue_key FROM sheet WHERE id=?', id)!
@@ -819,17 +801,20 @@ export function registerData(app: FastifyInstance) {
     `SELECT r.id, r.summary, r.sheet_id, r.bar_color FROM row r JOIN sheet s ON s.id=r.sheet_id
        WHERE s.workbook_id=? AND r.level='feat' AND r.deleted_at IS NULL ORDER BY s.position, r.position`, wbId)
 
-  const descendantIds = (rootId: number) => {
-    const links = all<{ id: number; parent_row_id: number | null }>(
-      'SELECT id, parent_row_id FROM row WHERE deleted_at IS NULL',
-    )
+  /** One parent index per request. Building it again for every epic made a filtered board reread the whole table. */
+  const childMap = () => {
     const kids = new Map<number, number[]>()
-    for (const r of links) {
+    for (const r of all<{ id: number; parent_row_id: number | null }>(
+      'SELECT id, parent_row_id FROM row WHERE deleted_at IS NULL',
+    )) {
       if (!r.parent_row_id) continue
       const list = kids.get(r.parent_row_id) ?? []
       list.push(r.id)
       kids.set(r.parent_row_id, list)
     }
+    return kids
+  }
+  const descendantsFrom = (kids: Map<number, number[]>, rootId: number) => {
     const keep = new Set<number>()
     const stack = [rootId]
     while (stack.length) {
@@ -844,13 +829,14 @@ export function registerData(app: FastifyInstance) {
   }
 
   /** One epic or several. Includes each epic row and everything under it. */
-  const epicScope = (raw: string | undefined, descendants: (id: number) => Set<number>) => {
+  const epicScope = (raw: string | undefined) => {
     const ids = (raw ?? '').split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0)
     if (!ids.length) return null
+    const kids = childMap()
     const keep = new Set<number>()
     for (const id of ids) {
       keep.add(id)
-      for (const child of descendants(id)) keep.add(child)
+      for (const child of descendantsFrom(kids, id)) keep.add(child)
     }
     return keep
   }
@@ -860,8 +846,9 @@ export function registerData(app: FastifyInstance) {
     async (req) => {
       const wb = get<{ id: number }>('SELECT id FROM workbook ORDER BY position, id LIMIT 1')
       if (!wb) return { columns: [] }
-      const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
-      const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
+      // Labels and owners are applied in the browser. Filtering them here
+      // returned an empty column list, and clearing the filter reused that
+      // empty payload so the cards never came back.
       // The board is committed work, with no escape hatch: an "include
       // everything" toggle made it stop answering the question it exists for.
       // Scope: any checked subset of epics; empty = every epic.
@@ -877,33 +864,20 @@ export function registerData(app: FastifyInstance) {
       ).map(hydrate))
       if (selectedNone) rows = []
       else if (ids.length) rows = rows.filter((r) => ids.includes(r.sheetId))
-      const epicKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      const epicKeep = epicScope(req.query.epicIds || req.query.epicId)
       const epicScoped = epicKeep != null
       if (epicKeep) rows = rows.filter((r) => epicKeep.has(r.id))
-      // FEAT scoping, same sentinel semantics: -1 = explicitly none.
-      const fRaw = (req.query.featIds ?? '').split(',').map(Number)
-      if (fRaw.includes(-1)) rows = []
-      else {
-        const fids = fRaw.filter((n) => Number.isInteger(n) && n > 0)
-        if (fids.length) rows = rows.filter((r) => r.feat && fids.includes(r.feat.id))
-      }
       // The pinned board is the hand-picked set: pinned cards regardless of
       // commit state — you pinned it because you want eyes on it.
+      // FEAT, label, owner, and commit are applied in the browser on this
+      // full list. Doing it here made "clear filter" paint an empty board.
       const pinnedOnly = req.query.pinned === '1'
       if (pinnedOnly) rows = rows.filter((r) => r.pinned)
-      // Commit filter (saved per browser): explicit states override each
-      // board's default — kanban's committed-only, the pinned board's "any".
-      const wantCommit = parseCommitFilter(req.query.commit)
-      if (wantCommit.length) rows = rows.filter((r) => wantCommit.includes(commitBucket(r.committed)))
 
       const visible = rows.filter((r) => {
-        // An epic board shows that epic's work. The global board stays committed-only.
-        if (!pinnedOnly && !wantCommit.length && !epicScoped && r.committed !== 1) return false
-        if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) return false
-        if (wantOwners.length) {
-          const o = (r.values['owner'] as { name?: string } | null)?.name
-          if (!o || !wantOwners.includes(o)) return false
-        }
+        // A sheet or epic request is the whole list. Only the workbook-wide
+        // board stays committed-only. The page filters labels and epics.
+        if (!pinnedOnly && !epicScoped && !ids.length && r.committed !== 1) return false
         return true
       })
       // The at-a-glance dashboard: totals per stage plus the states that need
@@ -930,7 +904,7 @@ export function registerData(app: FastifyInstance) {
         return mapped[r.stage ?? ''] ?? 'Open'
       }
       const statusOrder = ['Backlog', 'Open', 'Reopened', 'To Do', 'In Progress', 'Need Info', 'Pending Review', 'Blocked', 'Code Review', 'Pending Merge', 'Concept Commit', 'Execute Commit', 'Code Complete Met', 'Roadmap Gate Met', 'Target Gate Met', 'Commit Gate Met', 'Promotion Gate Met', 'Resolved', 'Closed', 'Done', 'Cancelled']
-      const columns = epicScoped
+      const columns = (epicScoped || ids.length)
         ? [...new Set(visible.map(statusLabel))]
           .sort((a, b) => {
             const ia = statusOrder.indexOf(a)
@@ -952,8 +926,8 @@ export function registerData(app: FastifyInstance) {
       return {
         columns,
         summary,
-        committedOnly: !epicScoped && wantCommit.length === 0,
-        commit: wantCommit,
+        committedOnly: !epicScoped,
+        commit: [],
         scope: ids.length ? 'selection' : 'workbook',
         sheetIds: ids,
         feats: workbookFeats(wb.id),
@@ -981,7 +955,7 @@ export function registerData(app: FastifyInstance) {
         scope === 'global' ? wb.id : Number(req.query.sheetId ?? 0),
       ).map(hydrate))
 
-      const ganttKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      const ganttKeep = epicScope(req.query.epicIds || req.query.epicId)
       if (ganttKeep) rows = rows.filter((r) => ganttKeep.has(r.id))
 
       // FEAT ancestor of any row — needed to lift dependencies when rolling up
@@ -998,70 +972,8 @@ export function registerData(app: FastifyInstance) {
       }
       const featAncestor = new Map<number, number | null>(rows.map((r) => [r.id, featOf(r.id)]))
 
-      // "Kanban items" mode: the same set the board shows — committed work only,
-      // with its parents kept so the bars still nest under something.
-      if (req.query.committedOnly === '1') {
-        const wantLabels = (req.query.labels ?? '').split(',').filter(Boolean)
-        const wantOwners = (req.query.owners ?? '').split(',').filter(Boolean)
-        const keep = new Set<number>()
-        for (const r of rows) {
-          if (r.level === 'feat' || r.level === 'epic') continue
-          if (r.committed !== 1) continue
-          if (wantLabels.length && !wantLabels.some((l) => r.labels.includes(l))) continue
-          if (wantOwners.length) {
-            const o = (r.values['owner'] as { name?: string } | null)?.name
-            if (!o || !wantOwners.includes(o)) continue
-          }
-          keep.add(r.id)
-          // keep the ancestors so the tree still reads
-          let p = r.parentId
-          let guard = 0
-          while (p && guard++ < 10) { keep.add(p); p = rows.find((x) => x.id === p)?.parentId ?? null }
-        }
-        rows = rows.filter((r) => keep.has(r.id))
-      }
-
-      // ---- data filters: epic / FEAT / label / owner ----------------------
-      // A matching task keeps its ancestors, so the tree never shows orphans.
-      const gRaw = (req.query.sheetIds ?? '').split(',').map(Number)
-      const fRaw = (req.query.featIds ?? '').split(',').map(Number)
-      const fSheets = gRaw.filter((n) => n > 0)
-      const fFeats = fRaw.filter((n) => n > 0)
-      if (gRaw.includes(-1) || fRaw.includes(-1)) rows = []   // explicit none
-      const fLabels2 = (req.query.labels ?? '').split(',').filter(Boolean)
-      const fOwners2 = (req.query.owners ?? '').split(',').filter(Boolean)
-      if (fSheets.length) rows = rows.filter((r) => fSheets.includes(r.sheetId))
-      if (fFeats.length) {
-        // the chosen FEATs' whole subtrees, plus their epic rows for context
-        const keep = new Set<number>()
-        for (const r of rows) {
-          const fid = r.level === 'feat' ? r.id : featAncestor.get(r.id) ?? null
-          if (fid && fFeats.includes(fid)) keep.add(r.id)
-        }
-        for (const r of rows) if (r.level === 'epic' && rows.some((x) => keep.has(x.id) && x.sheetId === r.sheetId)) keep.add(r.id)
-        rows = rows.filter((r) => keep.has(r.id))
-      }
-      if (fLabels2.length || fOwners2.length) {
-        const leafOk = (r: ReturnType<typeof hydrate>) => {
-          if (fLabels2.length && !fLabels2.some((l) => r.labels.includes(l))) return false
-          if (fOwners2.length) {
-            const o = (r.values['owner'] as { name?: string } | null)?.name
-            if (!o || !fOwners2.includes(o)) return false
-          }
-          return true
-        }
-        const keep = new Set<number>()
-        for (const r of rows) {
-          if (r.level === 'epic' || r.level === 'feat') continue
-          if (!leafOk(r)) continue
-          keep.add(r.id)
-          let pid = r.parentId
-          let guard = 0
-          while (pid && guard++ < 10) { keep.add(pid); pid = rows.find((x) => x.id === pid)?.parentId ?? null }
-        }
-        rows = rows.filter((r) => keep.has(r.id))
-      }
-
+      // FEAT, label, owner, and "kanban items" are applied in the browser
+      // on this full list.
       if (pull === 'feat') rows = rows.filter((r) => r.level === 'feat')
 
       const ids = new Set(rows.map((r) => r.id))
@@ -1227,7 +1139,7 @@ export function registerData(app: FastifyInstance) {
       const featNone = featRaw.includes(-1)
       const fFeats = featRaw.filter((n) => Number.isInteger(n) && n > 0)
       const fCommit = parseCommitFilter(req.query.commit)
-      const epicKeep = epicScope(req.query.epicIds || req.query.epicId, descendantIds)
+      const epicKeep = epicScope(req.query.epicIds || req.query.epicId)
       const matchesFieldFilters = (r: ReturnType<typeof hydrate>): boolean => {
         if (fLabels.length && !fLabels.some((l) => r.labels.includes(l))) return false
         if (fOwners.length) {

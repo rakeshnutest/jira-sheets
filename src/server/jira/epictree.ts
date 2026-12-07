@@ -41,10 +41,43 @@ const FIELDS = 'summary,description,status,issuetype,parent,priority,labels,assi
 function linkedOthers(issue: Issue): Array<{ key: string; typeName: string }> {
   const out: Array<{ key: string; typeName: string }> = []
   for (const link of issue.fields?.issuelinks ?? []) {
-    const other = link.inwardIssue ?? link.outwardIssue
-    if (other?.key) out.push({ key: other.key, typeName: other.fields?.issuetype?.name ?? '' })
+    // A parent link carries the child on outwardIssue. Taking only inwardIssue
+    // drops that child whenever both sides are present.
+    for (const other of [link.inwardIssue, link.outwardIssue]) {
+      if (other?.key) out.push({ key: other.key, typeName: other.fields?.issuetype?.name ?? '' })
+    }
   }
   return out
+}
+
+/** Issue keys already saved under this epic. A later Jira link is invisible to
+ *  an epic-link search once the feature itself is not linked on the epic. */
+function storedTreeKeys(sheetId: number, epicId: number): { feats: string[]; tasks: string[] } {
+  const rows = all<{ id: number; parent_row_id: number | null; level: string; issue_key: string | null }>(
+    'SELECT id, parent_row_id, level, issue_key FROM row WHERE sheet_id=? AND deleted_at IS NULL',
+    sheetId,
+  )
+  const kids = new Map<number, typeof rows>()
+  for (const r of rows) {
+    if (r.parent_row_id == null) continue
+    const list = kids.get(r.parent_row_id) ?? []
+    list.push(r)
+    kids.set(r.parent_row_id, list)
+  }
+  const feats: string[] = []
+  const tasks: string[] = []
+  const keyOk = (k: string | null): k is string => !!k && /^[A-Z][A-Z0-9]+-\d+$/.test(k)
+  const walk = (id: number) => {
+    for (const c of kids.get(id) ?? []) {
+      if (keyOk(c.issue_key)) {
+        if (c.level === 'feat') feats.push(c.issue_key)
+        else if (c.level === 'task' || c.level === 'bug') tasks.push(c.issue_key)
+      }
+      walk(c.id)
+    }
+  }
+  walk(epicId)
+  return { feats, tasks }
 }
 
 function isFeatType(typeName: string, key: string): boolean {
@@ -148,7 +181,11 @@ export async function pullEpicTree(epicRowId: number): Promise<{
   }
 
   const epicIssue = await request<Issue>(`/issue/${encodeURIComponent(key)}`, { query: { fields: 'issuelinks' } })
-  const featKeyList = [...new Set(linkedOthers(epicIssue).filter((o) => isFeatType(o.typeName, o.key)).map((o) => o.key))]
+  const stored = storedTreeKeys(epic.sheet_id, epic.id)
+  const featKeyList = [...new Set([
+    ...linkedOthers(epicIssue).filter((o) => isFeatType(o.typeName, o.key)).map((o) => o.key),
+    ...stored.feats,
+  ])]
   const featIssues: Issue[] = []
   for (let i = 0; i < featKeyList.length; i += 40) {
     const batch = featKeyList.slice(i, i + 40)
@@ -175,9 +212,11 @@ export async function pullEpicTree(epicRowId: number): Promise<{
   }
   for (const feat of featIssues) {
     for (const other of linkedOthers(feat)) {
-      if ((other.typeName === 'Task' || other.typeName === 'Bug' || other.typeName === 'Story') && !have.has(other.key)) extraKeys.add(other.key)
+      const child = !other.typeName || other.typeName === 'Task' || other.typeName === 'Bug' || other.typeName === 'Story' || other.typeName === 'Sub-task'
+      if (child && !have.has(other.key)) extraKeys.add(other.key)
     }
   }
+  for (const taskKey of stored.tasks) if (!have.has(taskKey)) extraKeys.add(taskKey)
   const extras: Issue[] = []
   const extraList = [...extraKeys]
   for (let i = 0; i < extraList.length; i += 40) {

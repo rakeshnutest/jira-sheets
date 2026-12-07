@@ -44,41 +44,85 @@ const LINK_TYPES = [['commit', 'GitHub commit'], ['pr', 'GitHub PR'], ['gerrit',
 const DEP_TYPES = [['FS', 'Finish → Start'], ['SS', 'Start → Start'], ['FF', 'Finish → Finish'], ['SF', 'Start → Finish']]
 
 /**
- * Filters survive view switches AND reloads: a board filtered to JAN-2027 is
- * still the January board when you come back to the tab. Stored per browser
- * in localStorage — each person keeps their own dashboard.
+ * Filters belong to one board of one epic. The sheet, Kanban, and Gantt of
+ * epic A do not share a filter, and epic B starts clear. Each browser keeps
+ * its own map, so a reload of this board restores only this board.
  */
-const FILTER_KEY = 'chia.filters.v1'
+const FILTER_KEY = 'chia.filters.v2'
+const filterBags = new Map()
+let activeScope = null
 
-function saveFilters() {
-  try {
-    localStorage.setItem(FILTER_KEY, JSON.stringify({
-      labels: [...S.filters.labels],
-      owners: [...S.filters.owners],
-      kpis: [...S.filters.kpis],
-      commit: [...S.filters.commit],
-      epics: [...S.epicSel],
-      feats: [...S.featSel],
-      epicRows: [...S.epicRowSel],
-      epicRowAll: S.epicRowAll,
-    }))
-  } catch { /* storage full or blocked — filters just become session-only */ }
+function freshBag() {
+  return {
+    labels: new Set(), owners: new Set(), kpis: new Set(), commit: new Set(),
+    feats: new Set(), epicRows: new Set(), epicRowAll: false,
+  }
 }
-
+function bagFrom(raw) {
+  const commit = (raw?.commit ?? []).filter((x) => ['committed', 'deferred', 'blank'].includes(x))
+  return {
+    labels: new Set(raw?.labels ?? []),
+    owners: new Set(raw?.owners ?? []),
+    kpis: new Set(raw?.kpis ?? []),
+    commit: new Set(commit),
+    feats: new Set((raw?.feats ?? []).filter((n) => n === -1 || (Number.isInteger(n) && n > 0))),
+    epicRows: new Set((raw?.epicRows ?? []).filter((n) => Number.isInteger(n) && n > 0)),
+    epicRowAll: !!raw?.epicRowAll,
+  }
+}
+function scopeKey() {
+  if (S.view === 'commit' || S.view === 'pinned' || S.view === 'git' || S.view === 'admin') return S.view
+  const epic = S.view === 'sheet' ? (S.focusEpicId || 0) : (S.boardEpicId || S.focusEpicId || 0)
+  return `${S.view}:${epic}`
+}
+function writeFilters() {
+  try {
+    const boards = {}
+    for (const [key, bag] of filterBags) {
+      boards[key] = {
+        labels: [...bag.labels], owners: [...bag.owners], kpis: [...bag.kpis], commit: [...bag.commit],
+        feats: [...bag.feats], epicRows: [...bag.epicRows], epicRowAll: bag.epicRowAll,
+      }
+    }
+    localStorage.setItem(FILTER_KEY, JSON.stringify({ v: 2, boards }))
+  } catch { /* storage full or blocked — filters stay for this session */ }
+}
+function persistActive() {
+  if (!activeScope) return
+  filterBags.set(activeScope, {
+    labels: S.filters.labels, owners: S.filters.owners, kpis: S.filters.kpis, commit: S.filters.commit,
+    feats: S.featSel, epicRows: S.epicRowSel, epicRowAll: !!S.epicRowAll,
+  })
+  writeFilters()
+}
+/** Save the board we are leaving, then load the filter for the board now on screen. */
+function useBoardScope() {
+  persistActive()
+  const key = scopeKey()
+  if (key === activeScope) return
+  const bag = filterBags.get(key) ?? freshBag()
+  filterBags.set(key, bag)
+  S.filters = { labels: bag.labels, owners: bag.owners, kpis: bag.kpis, commit: bag.commit }
+  S.featSel = bag.feats
+  S.epicRowSel = bag.epicRows
+  S.epicRowAll = bag.epicRowAll
+  activeScope = key
+}
 function restoreFilters() {
   try {
     const raw = localStorage.getItem(FILTER_KEY)
     if (!raw) return
-    const f = JSON.parse(raw)
-    S.filters.labels = new Set(f.labels ?? [])
-    S.filters.owners = new Set(f.owners ?? [])
-    S.filters.kpis = new Set(f.kpis ?? [])
-    S.filters.commit = new Set((f.commit ?? []).filter((x) => ['committed', 'deferred', 'blank'].includes(x)))
-    S.epicSel = new Set(f.epics ?? [])
-    S.featSel = new Set(f.feats ?? [])
-    S.epicRowSel = new Set((f.epicRows ?? []).filter((n) => Number.isInteger(n) && n > 0))
-    S.epicRowAll = !!f.epicRowAll
+    const saved = JSON.parse(raw)
+    const boards = saved?.boards
+    if (!boards || typeof boards !== 'object') return
+    for (const [key, bag] of Object.entries(boards)) filterBags.set(key, bagFrom(bag))
   } catch { /* corrupt state is worth less than a clean start */ }
+}
+function rowsInScope() {
+  const rows = S.sheetRows[S.sheetId] ?? S.rows ?? []
+  const epicId = S.view === 'sheet' ? S.focusEpicId : (S.boardEpicId || S.focusEpicId)
+  if (!epicId) return rows
+  return rows.filter((r) => r.id === epicId || epicUnder(r, epicId, rows))
 }
 
 const S = {
@@ -744,7 +788,6 @@ async function go(view) {
   const top = scroller.scrollTop
   const left = scroller.scrollLeft
   hideHover()
-  saveFilters()
   if (!same) {
     scroller.classList.remove('boardhost', 'gantthost')
     $('#epic').hidden = true; $('#subbar').hidden = true
@@ -812,6 +855,11 @@ async function viewSheet() {
   }
   const pullEpicId = epicFocus?.issueKey && !S.treeLoaded.has(epicFocus.id) ? epicFocus.id : null
   const epicRow = isComponent ? epicFocus : rows.find((r) => r.level === 'epic')
+  if (!isComponent && epicRow) {
+    S.focusEpicId = epicRow.id
+    S.boardEpicId = epicRow.id
+  }
+  useBoardScope()
   const reportable = rows.filter((r) => r.level !== 'epic' && r.level !== 'feat')
   const updatedCount = reportable.filter((r) => r.commentedSinceClear).length
 
@@ -1370,16 +1418,19 @@ function knownLabels() {
   for (const list of Object.values(S.sheetRows ?? {})) {
     for (const r of list) for (const l of r.labels ?? []) names.add(l)
   }
+  for (const r of S.rows ?? []) for (const l of r.labels ?? []) names.add(l)
   return [...names].filter(Boolean).sort((a, b) => a.localeCompare(b))
 }
-function knownOwners() {
+function knownOwners(rows) {
   const byName = new Map()
   const add = (name, displayName) => {
     if (!name) return
     if (!byName.has(name)) byName.set(name, displayName || name)
   }
-  for (const p of S.boot?.people ?? []) add(p.username, p.display_name)
-  for (const list of Object.values(S.sheetRows ?? {})) {
+  const limited = Array.isArray(rows)
+  const lists = limited ? [rows] : Object.values(S.sheetRows ?? {})
+  if (!limited) for (const p of S.boot?.people ?? []) add(p.username, p.display_name)
+  for (const list of lists) {
     for (const r of list) add(r.values?.owner?.name, r.values?.owner?.displayName)
   }
   return [...byName.entries()]
@@ -1389,8 +1440,9 @@ function knownOwners() {
 
 function sheetFilterBar(shown, total, rows, epicId) {
   const bar = $('#subbar'); bar.hidden = false; bar.innerHTML = ''
-  const owners = knownOwners()
-  const labels = [...new Set(rows.flatMap((r) => r.labels ?? []))].sort()
+  const scope = epicId ? rows.filter((r) => r.id === epicId || epicUnder(r, epicId, rows)) : rows
+  const owners = knownOwners(scope)
+  const labels = knownLabels()
   const mk = (kind, label, options, keyOf, labelOf) => {
     const sel = S.filters[kind]
     const b = el('button', 'tb', sel.size ? `${label}: ${sel.size}` : `${label} ▾`)
@@ -2857,6 +2909,7 @@ const epicSelLabel = () => S.boardEpicId
 /* ======================= COMMIT BOARD ======================= */
 async function viewCommit() {
   const seq = S.paintSeq
+  useBoardScope()
   const qs = new URLSearchParams()
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
   if (S.filters.owners.size) qs.set('owners', [...S.filters.owners].join(','))
@@ -3025,15 +3078,13 @@ function filterBar(shown, total, which) {
       [{ k: 'committed', l: '\u2713 Committed' }, { k: 'deferred', l: '\u25cb Deferred' }, { k: 'blank', l: '\u2014 Blank (undecided)' }],
       (o) => o.k, (o) => o.l)
   }
+  const optionRows = S.view === 'commit' ? null : rowsInScope()
   if (which.includes('labels')) mk('labels', 'Labels', knownLabels().map((name) => ({ name })), (l) => l.name, (l) => l.name)
-  if (which.includes('owners')) mk('owners', 'Owner', knownOwners(), (p) => p.name, (p) => p.displayName)
+  if (which.includes('owners')) mk('owners', 'Owner', knownOwners(optionRows), (p) => p.name, (p) => p.displayName)
   if (which.includes('kpis')) mk('kpis', 'KPI', S.boot.kpis, (k) => k.key, (k) => k.label)
   const shownEl = el('span', null, `${shown} of ${total} shown`)
   const activeFilters = S.filters.labels.size + S.filters.owners.size + S.filters.kpis.size + S.filters.commit.size
-  if (activeFilters) {
-    shownEl.title = 'This filter is saved — it stays applied when you leave and come back'
-    shownEl.textContent += ' · saved'
-  }
+  if (activeFilters) shownEl.title = 'This filter stays on this board'
   bar.append(shownEl)
   if (activeFilters) {
     const c = el('button', 'tb', 'clear all')
@@ -3048,12 +3099,14 @@ async function viewKanban(opts = {}) {
   const pinnedBoard = !!opts.pinned
   if (pinnedBoard) await ensureEpicBoard()
   else if (!await ensureEpicBoard()) {
+    useBoardScope()
     if (!fresh(seq)) return
     topbar(['⊞ Kanban', 'spacer'])
     $('#view').innerHTML = ''
     $('#view').append(el('div', 'empty', 'Select an epic. Kanban shows that epic only.'))
     return
   }
+  useBoardScope()
   const qs = new URLSearchParams()
   if (pinnedBoard) qs.set('pinned', '1')
   if (S.filters.labels.size) qs.set('labels', [...S.filters.labels].join(','))
@@ -3318,14 +3371,12 @@ async function businessStrip() {
 /* ======================= GANTT ======================= *//* ======================= GANTT ======================= */
 const DAYMS = 86400000
 
-/** The Gantt's data-filter bar: Epics, FEATs, Labels, Owner — at the bottom,
- *  persisted with the rest of the filters, and ALWAYS rendered, including on
- *  an empty result. */
+/** The Gantt's data-filter bar. It belongs to this epic's Gantt only. */
 function buildGanttFilterBar(d, shownCount) {
   const fb = el('div', 'selbar')
-  const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
-  const cnt = el('span', null, `${shownCount} bars shown${active ? ' · filtered · saved' : ''}`)
-  if (active) cnt.title = 'These filters persist across tabs and reloads'
+  const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size
+  const cnt = el('span', null, `${shownCount} bars shown${active ? ' · filtered' : ''}`)
+  if (active) cnt.title = 'This filter stays on this epic’s Gantt'
   fb.append(cnt)
   if (active) {
     const c = el('button', 'tb', 'clear all')
@@ -3374,6 +3425,7 @@ function placedSpan(b) {
 async function viewGantt() {
   const seq = S.paintSeq
   if (!await ensureEpicBoard()) {
+    useBoardScope()
     if (!fresh(seq)) return
     topbar(['▭ Gantt', 'spacer'])
     $('#view').innerHTML = ''
@@ -3381,6 +3433,7 @@ async function viewGantt() {
     return
   }
   S.ganttColor = 'feat'
+  useBoardScope()
   const epicIds = epicChoice()
   const qs = new URLSearchParams({ scope: 'sheet', sheetId: String(S.sheetId), pull: 'all' })
   if (epicIds.length) qs.set('epicIds', epicIds.join(','))
@@ -3434,7 +3487,7 @@ async function viewGantt() {
     bar.append(b)
   }
   pick('Labels', knownLabels().map((name) => ({ name })), S.filters.labels, (l) => l.name, (l) => l.name)
-  pick('Owner', knownOwners(), S.filters.owners, (o) => o.name, (o) => o.displayName)
+  pick('Owner', knownOwners(rowsInScope()), S.filters.owners, (o) => o.name, (o) => o.displayName)
   for (const z of ['day', 'week', 'month']) {
     const b = el('button', 'tb', z); b.setAttribute('aria-pressed', String(S.ganttZoom === z))
     b.onclick = () => { S.ganttZoom = z; go('gantt') }; bar.append(b)
@@ -3450,7 +3503,7 @@ async function viewGantt() {
   const bars = d.bars
   const dated = bars.filter((b) => placedSpan(b))
   if (!dated.length) {
-    const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size + S.epicSel.size
+    const active = S.featSel.size + S.filters.labels.size + S.filters.owners.size
     if (!fresh(seq)) return
     $('#view').innerHTML = ''
     $('#view').classList.add('gantthost')
